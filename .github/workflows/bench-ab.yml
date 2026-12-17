@@ -66,6 +66,7 @@ jobs:
           sudo apt install -y clang libclang-dev
 
       - name: Record runner
+        # in the log as well, as the step summary is not available through the API
         run: |
           {
             echo "### Runner"
@@ -73,7 +74,7 @@ jobs:
             lscpu | grep -E '^(Model name|CPU\(s\)|Thread\(s\) per core|Hypervisor vendor|L3 cache):'
             uname -r
             echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Build baseline and fix executables
         run: |

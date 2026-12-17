@@ -5,10 +5,15 @@ For every pair, criterion compares the saved fix baseline with the saved
 base baseline of the same pair without sampling again, so each pair gets
 criterion's own change estimate and p-value. A benchmark counts as improved
 or regressed only when every pair agrees and is significant.
+
+Each run is also checked against the other runs of its side, and its
+samples against each other, so that a run disturbed by another task on the
+host shows up instead of silently shifting one pair.
 """
 
 import argparse
 import csv
+import json
 import re
 import subprocess
 import sys
@@ -54,6 +59,32 @@ def compare_pair(exe: Path, out_dir: Path, pair: int) -> dict[str, dict]:
     return changes
 
 
+def run_stats(criterion_dir: Path, name: str, label: str) -> tuple[float, float]:
+    """Median time per iteration of one run, and its drift from the first
+    half of its samples to the second half."""
+    sample = json.loads((criterion_dir / name / label / "sample.json").read_text())
+    per_iter = [t / i for t, i in zip(sample["times"], sample["iters"])]
+    half = len(per_iter) // 2
+    drift = median(per_iter[half:]) / median(per_iter[:half]) - 1
+    return median(per_iter), drift
+
+
+def flag_runs(criterion_dir: Path, names: list[str], pairs: list[int],
+              limit: float) -> list[tuple[int, str, str, float, float]]:
+    """Runs whose median strays from the median of the same side's runs, or
+    whose samples drift within the run, by more than `limit`."""
+    flagged = []
+    for name in names:
+        for side in ("base", "fix"):
+            stats = {p: run_stats(criterion_dir, name, f"{side}-{p}") for p in pairs}
+            side_median = median(m for m, _ in stats.values())
+            for p, (m, drift) in stats.items():
+                deviation = m / side_median - 1
+                if abs(deviation) > limit or abs(drift) > limit:
+                    flagged.append((p, side, name, deviation, drift))
+    return flagged
+
+
 def verdict(per_pair: list[dict]) -> str:
     if all(c["significant"] and c["high"] < 0 for c in per_pair):
         return "improved in every pair"
@@ -67,7 +98,10 @@ def main() -> int:
     parser.add_argument("out_dir", type=Path, help="OUT_DIR given to ab.sh")
     parser.add_argument("exe", type=Path,
                         help="either benchmark executable, used only to load baselines")
+    parser.add_argument("--limit", type=float, default=5.0,
+                        help="percent beyond which a run counts as disturbed (default 5)")
     args = parser.parse_args()
+    limit = args.limit / 100
 
     with open(args.out_dir / "runs.tsv", newline="") as f:
         runs = list(csv.DictReader(f, delimiter="\t"))
@@ -77,15 +111,30 @@ def main() -> int:
 
     results = {p: compare_pair(args.exe, args.out_dir, p) for p in pairs}
     names = sorted({n for changes in results.values() for n in changes})
+    flagged = flag_runs(args.out_dir / "criterion", names, pairs, limit)
+    flagged_pairs = {(name, p) for p, _, name, _, _ in flagged}
 
     print("### Summary\n")
-    print("| Benchmark | Median change | Change per pair | Verdict |")
-    print("|---|---|---|---|")
+    print("| Benchmark | Median change | Change per pair | Disturbed pairs | Verdict |")
+    print("|---|---|---|---|---|")
     for n in names:
         per_pair = [results[p][n] for p in pairs if n in results[p]]
         mids = [c["mid"] for c in per_pair]
         listed = ", ".join(f"{m:+.1f}%" for m in mids)
-        print(f"| {n} | {median(mids):+.1f}% | {listed} | {verdict(per_pair)} |")
+        disturbed = ", ".join(str(p) for p in pairs if (n, p) in flagged_pairs) or "none"
+        print(f"| {n} | {median(mids):+.1f}% | {listed} | {disturbed} | {verdict(per_pair)} |")
+
+    print("\n### Run consistency\n")
+    if flagged:
+        print(f"Runs straying more than {args.limit:g}% from the other runs of their side, "
+              "or drifting more than that within themselves:\n")
+        print("| Run | Benchmark | Deviation from side median | Drift within run |")
+        print("|---|---|---|---|")
+        for p, side, name, deviation, drift in flagged:
+            print(f"| {side}-{p} | {name} | {deviation:+.1%} | {drift:+.1%} |")
+    else:
+        print(f"No run strayed more than {args.limit:g}% from the other runs of its side "
+              "or drifted more than that within itself.")
 
     print("\n### Pairs\n")
     print("| Pair | First | Steal base / fix | Benchmark | Change (95% CI) | p |")
