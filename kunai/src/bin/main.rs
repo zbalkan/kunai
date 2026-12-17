@@ -51,7 +51,7 @@ use kunai::util::namespace::{Mnt, Namespace};
 use kunai_macros::StrEnum;
 use libc::{RLIM_INFINITY, RLIMIT_MEMLOCK};
 use log::LevelFilter;
-use lru_st::collections::LruHashSet;
+use lru_st::collections::{LruHashMap, LruHashSet};
 use pure_magic::MagicDb;
 use serde::{Deserialize, Serialize};
 
@@ -928,6 +928,8 @@ struct EventConsumer<'s> {
     tcp_dns_streams: TcpDnsStreams,
     // account tables resolved for the event being handled, by namespace
     event_tables: Vec<(Mnt, AccountTables)>,
+    // account tables by namespace, kept until an event changes their files
+    account_tables: LruHashMap<Mnt, AccountTables>,
     sink: EventSink<'s>,
 }
 
@@ -1291,6 +1293,7 @@ impl EventConsumer<'_> {
             exited_tasks: 0,
             tcp_dns_streams: TcpDnsStreams::default(),
             event_tables: Vec::new(),
+            account_tables: LruHashMap::with_max_entries(ACCOUNT_TABLES_CACHE_SIZE),
             sink: EventSink {
                 config,
                 json_buf: Vec::new(),
@@ -2151,6 +2154,11 @@ impl EventConsumer<'_> {
             if let Some((_, t)) = self.event_tables.iter().find(|(n, _)| *n == ns) {
                 return t.clone();
             }
+            if let Some(t) = self.account_tables.get(&ns) {
+                let t = t.clone();
+                self.event_tables.push((ns, t.clone()));
+                return t;
+            }
             let t = self
                 .sink
                 .caches
@@ -2167,6 +2175,7 @@ impl EventConsumer<'_> {
                     )
                 })
                 .unwrap_or_default();
+            self.account_tables.insert(ns, t.clone());
             self.event_tables.push((ns, t.clone()));
             t
         };
@@ -2318,6 +2327,14 @@ impl EventConsumer<'_> {
 
     fn handle_event(&mut self, evt: EbpfEvent) {
         self.event_tables.clear();
+        // tables are read again only once an event shows that the account
+        // files of a namespace changed, in the same order as other events,
+        // so events before the change keep the names they had
+        if changes_account_files(&evt)
+            && let Some(ns) = Self::task_mnt_ns(evt.info())
+        {
+            self.account_tables.remove(&ns);
+        }
         self.cache_namespaces(evt.info());
         self.track_task(evt.info());
 
@@ -2601,6 +2618,30 @@ impl Stats {
 const EVENT_HOLD: Duration = Duration::from_millis(100);
 
 const CONSUMER_QUEUE_SIZE: usize = 512;
+
+/// Mount namespaces whose account tables are kept between events; the
+/// least recently used are dropped, which also forgets dead namespaces.
+const ACCOUNT_TABLES_CACHE_SIZE: usize = 1024;
+
+/// Files the user and group tables are read from.
+const ACCOUNT_FILES: [&[u8]; 2] = [b"/etc/passwd", b"/etc/group"];
+
+/// True if the event writes, creates, renames or removes an account file
+/// in the mount namespace of its task. Tools such as useradd write a copy
+/// and rename it over the original, which the rename's new name catches.
+fn changes_account_files(evt: &EbpfEvent) -> bool {
+    let is_account_file = |p: &kunai_common::path::Path| ACCOUNT_FILES.contains(&p.as_slice());
+    match evt {
+        EbpfEvent::File(e) => {
+            !matches!(e.info.etype, Type::Read | Type::ReadConfig) && is_account_file(&e.data.path)
+        }
+        EbpfEvent::FileRename(e) => {
+            is_account_file(&e.data.old_name) || is_account_file(&e.data.new_name)
+        }
+        EbpfEvent::Unlink(e) => is_account_file(&e.data.path),
+        _ => false,
+    }
+}
 
 /// Number of past timestamps the consumer checks event order against.
 #[cfg(debug_assertions)]
@@ -4456,6 +4497,7 @@ mod tests {
             exited_tasks: 0,
             tcp_dns_streams: TcpDnsStreams::default(),
             event_tables: Vec::new(),
+            account_tables: LruHashMap::with_max_entries(ACCOUNT_TABLES_CACHE_SIZE),
             sink: EventSink {
                 config: Config::default(),
                 json_buf: Vec::new(),
@@ -4515,6 +4557,115 @@ mod tests {
         // the next event starts from an empty set
         c.handle_event(clone_event(in_ns(200, 42), in_ns(199, 42)));
         assert_eq!(c.event_tables.len(), 2);
+    }
+
+    #[test]
+    fn account_file_changes_detected() {
+        let path = |p: &str| kunai_common::path::Path::try_from(PathBuf::from(p)).unwrap();
+        let info = |etype| bpf_events::EventInfo {
+            etype,
+            ..Default::default()
+        };
+        let file = |etype, p: &str| {
+            EbpfEvent::File(Box::new(bpf_events::Event {
+                info: info(etype),
+                data: bpf_events::FileData { path: path(p) },
+            }))
+        };
+        let rename = |old: &str, new: &str| {
+            EbpfEvent::FileRename(Box::new(bpf_events::Event {
+                info: info(Type::FileRename),
+                data: bpf_events::FileRenameData {
+                    old_name: path(old),
+                    new_name: path(new),
+                },
+            }))
+        };
+        let unlink = |p: &str| {
+            EbpfEvent::Unlink(Box::new(bpf_events::Event {
+                info: info(Type::FileUnlink),
+                data: bpf_events::UnlinkData {
+                    path: path(p),
+                    success: true,
+                },
+            }))
+        };
+
+        // writes in place, as with echo >> /etc/passwd
+        assert!(changes_account_files(&file(
+            Type::WriteConfig,
+            "/etc/passwd"
+        )));
+        assert!(changes_account_files(&file(Type::WriteClose, "/etc/group")));
+        assert!(changes_account_files(&file(Type::FileCreate, "/etc/group")));
+        // a copy renamed over the original, as with useradd or sed -i
+        assert!(changes_account_files(&rename(
+            "/etc/passwd+",
+            "/etc/passwd"
+        )));
+        assert!(changes_account_files(&rename("/etc/group", "/etc/group-")));
+        assert!(changes_account_files(&unlink("/etc/passwd")));
+
+        // reads and other files leave the tables alone
+        assert!(!changes_account_files(&file(
+            Type::ReadConfig,
+            "/etc/passwd"
+        )));
+        assert!(!changes_account_files(&file(
+            Type::WriteConfig,
+            "/etc/hosts"
+        )));
+        assert!(!changes_account_files(&file(
+            Type::WriteConfig,
+            "/etc/passwd-"
+        )));
+        assert!(!changes_account_files(&rename("/tmp/a", "/tmp/b")));
+    }
+
+    #[test]
+    fn account_tables_kept_until_account_files_change() {
+        let in_ns = |tgid: i32, ns: u32| {
+            let mut t = TaskInfo {
+                tgid,
+                pid: tgid,
+                ..Default::default()
+            };
+            t.namespaces.mnt = Some(ns).into();
+            t
+        };
+        let ns: Mnt = Mnt::from_inum(42);
+        let mut c = event_consumer();
+        // tables that a fresh lookup cannot produce here, as namespace 42
+        // has no process to open it through
+        c.account_tables.insert(
+            ns,
+            (Some(Arc::new(kunai::util::account::Users::default())), None),
+        );
+        let cached =
+            |c: &mut EventConsumer| c.account_tables.get(&ns).is_some_and(|t| t.0.is_some());
+
+        // a clone event reuses them
+        c.handle_event(clone_event(in_ns(200, 42), in_ns(199, 42)));
+        assert!(cached(&mut c));
+
+        // an event changing the account files of another namespace leaves
+        // them, while one of this namespace has them read again
+        let write = |task: TaskInfo| {
+            EbpfEvent::File(Box::new(bpf_events::Event {
+                info: bpf_events::EventInfo {
+                    etype: Type::WriteConfig,
+                    process: task,
+                    ..Default::default()
+                },
+                data: bpf_events::FileData {
+                    path: kunai_common::path::Path::try_from(PathBuf::from("/etc/passwd")).unwrap(),
+                },
+            }))
+        };
+        c.handle_event(write(in_ns(300, 7)));
+        assert!(cached(&mut c));
+        c.handle_event(write(in_ns(200, 42)));
+        assert!(!cached(&mut c));
     }
 
     fn clone_event(task: TaskInfo, parent: TaskInfo) -> EbpfEvent {
