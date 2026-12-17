@@ -29,6 +29,13 @@ aya-ebpf = { workspace = true }
 aya = { workspace = true }
 thiserror = { workspace = true }
 uuid = { workspace = true }
+# benchmarks
+criterion = "0.8.2"
+
+[[bench]]
+name = "decode"
+harness = false
+required-features = ["user"]
 
 [build-dependencies]
 bindgen = "0.72"

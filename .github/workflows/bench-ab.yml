@@ -1,0 +1,83 @@
+# A/B benchmark for one fix branch, run on the same runner in one job.
+# Lives on bench/* branches of a fork only and is never merged upstream.
+name: Bench A/B
+
+on:
+  push:
+    branches: ["bench/**"]
+  workflow_dispatch:
+    inputs:
+      base_ref:
+        description: Baseline branch
+        default: main
+      fix_ref:
+        description: Branch holding the fix
+        default: fix/issue-2-decode-slice-copy
+      rounds:
+        description: Number of A/B rounds
+        default: "2"
+
+env:
+  CARGO_TERM_COLOR: always
+  # per-issue settings: the fix branch and the bench command
+  BASE_REF: ${{ inputs.base_ref || 'main' }}
+  FIX_REF: ${{ inputs.fix_ref || 'fix/issue-2-decode-slice-copy' }}
+  ROUNDS: ${{ inputs.rounds || '2' }}
+  BENCH_CMD: cargo bench -p kunai-common --features user --bench decode --
+
+jobs:
+  ab:
+    # benchmarks support PRs from the fork, upstream CI never runs them
+    if: github.repository != 'kunai-project/kunai'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # all branches, as the job merges the baseline and the fix
+          fetch-depth: 0
+
+      - name: Install system tools
+        run: |
+          set -euxo pipefail
+          sudo apt update -y
+          sudo apt install -y clang libclang-dev
+
+      - name: Run A/B rounds
+        run: |
+          set -euxo pipefail
+          git config user.name "bench"
+          git config user.email "bench@localhost"
+          bench_head="$(git rev-parse HEAD)"
+          for round in $(seq 1 "$ROUNDS"); do
+            git checkout -q --detach "$bench_head"
+            if [ "$BASE_REF" != main ]; then
+              git merge -q --no-edit "origin/$BASE_REF"
+            fi
+            $BENCH_CMD --save-baseline base | tee "base-$round.txt"
+            git merge -q --no-edit "origin/$FIX_REF"
+            $BENCH_CMD --baseline base | tee "fix-$round.txt"
+          done
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### ${FIX_REF} against ${BASE_REF}"
+            for f in fix-*.txt; do
+              echo "#### ${f%.txt}"
+              echo '```'
+              cat "$f"
+              echo '```'
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-ab
+          path: |
+            base-*.txt
+            fix-*.txt
+            target/criterion
