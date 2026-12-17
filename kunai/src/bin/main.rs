@@ -5379,4 +5379,128 @@ mod tests {
         assert_eq!(scans.len(), 1);
         assert_eq!(scans[0]["data"]["scan_error"], serde_json::Value::Null);
     }
+
+    /// Not a test: times `handle_event` for the bench workflow, and runs
+    /// only with `--ignored`. BENCH_OUT_DIR and BENCH_LABEL name the result
+    /// file, BENCH_SCENARIO is `host` or `container` (root only), and
+    /// BENCH_WARMUP_EVENTS, BENCH_SAMPLES and BENCH_EVENTS size the run.
+    #[test]
+    #[ignore = "benchmark, run by scripts/bench/ab.sh"]
+    fn bench_handle_event() {
+        use std::process::Command;
+        use std::time::{Duration, Instant};
+
+        let size = |name: &str, default: usize| -> usize {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(default)
+        };
+        let warmup = size("BENCH_WARMUP_EVENTS", 100_000);
+        let samples = size("BENCH_SAMPLES", 300);
+        let events = size("BENCH_EVENTS", 5_000);
+        let scenario = std::env::var("BENCH_SCENARIO").unwrap_or_else(|_| "host".into());
+        let out = PathBuf::from(std::env::var("BENCH_OUT_DIR").expect("BENCH_OUT_DIR is set"))
+            .join(format!(
+                "{}.json",
+                std::env::var("BENCH_LABEL").expect("BENCH_LABEL is set")
+            ));
+
+        let host_ns: Mnt = Mnt::from_pid(process::id()).expect("own mount namespace");
+        // task and parent are live processes of the namespace, as the
+        // consumer opens their namespaces through procfs; a task that is its
+        // own parent would make every ancestor walk hit its length limit
+        let mut container = None;
+        let (pid, ppid) = if scenario == "container" {
+            let child = Command::new("unshare")
+                .args([
+                    "--mount",
+                    "--propagation",
+                    "private",
+                    "--fork",
+                    "--kill-child",
+                ])
+                .args(["sleep", "3600"])
+                .spawn()
+                .expect("unshare needs root");
+            let unshare_pid = child.id();
+            container = Some(child);
+            // unshare enters the namespace, then forks sleep inside it
+            let children = format!("/proc/{unshare_pid}/task/{unshare_pid}/children");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let sleep_pid = loop {
+                let found = fs::read_to_string(&children)
+                    .ok()
+                    .and_then(|c| c.split_whitespace().next()?.parse::<u32>().ok())
+                    .filter(|&p| Mnt::from_pid::<Mnt>(p).is_ok_and(|ns| ns != host_ns));
+                if let Some(p) = found {
+                    break p;
+                }
+                assert!(Instant::now() < deadline, "container namespace not ready");
+                thread::sleep(Duration::from_millis(10));
+            };
+            (sleep_pid, unshare_pid)
+        } else {
+            (process::id(), std::os::unix::process::parent_id())
+        };
+
+        let task_in_ns = |pid: u32| {
+            let ns: Mnt = Mnt::from_pid(pid).expect("task mount namespace");
+            // the process key comes from tg_uuid, so it must differ too
+            let mut t = TaskInfo {
+                tgid: pid as i32,
+                pid: pid as i32,
+                tg_uuid: kunai_common::uuid::ProcUuid {
+                    leader_start_time_ns: 0,
+                    random: 0,
+                    tgid: pid as i32,
+                },
+                ..Default::default()
+            };
+            t.namespaces.mnt = Some(ns.inum).into();
+            t
+        };
+        let (task, parent) = (task_in_ns(pid), task_in_ns(ppid));
+
+        let mut c = event_consumer();
+        c.system_info.mount_ns = host_ns;
+        // an IoC that never matches turns printing off without a rule scan
+        c.sink.iocs.insert("bench.invalid".into(), 0);
+        // kunai always sees host processes, which keeps the host namespace
+        // open for the host account tables of container events
+        let host_task = task_in_ns(process::id());
+        let host_parent = task_in_ns(std::os::unix::process::parent_id());
+        c.handle_event(clone_event(host_task, host_parent));
+
+        let mut run = |n: usize| {
+            for _ in 0..n {
+                c.handle_event(clone_event(task, parent));
+            }
+        };
+
+        run(warmup);
+        let ns_per_event: Vec<f64> = (0..samples)
+            .map(|_| {
+                let start = Instant::now();
+                run(events);
+                start.elapsed().as_nanos() as f64 / events as f64
+            })
+            .collect();
+
+        fs::write(
+            &out,
+            serde_json::json!({
+                "scenario": scenario,
+                "events_per_sample": events,
+                "ns_per_event": ns_per_event,
+            })
+            .to_string(),
+        )
+        .expect("result file is writable");
+
+        if let Some(mut child) = container {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
 }
