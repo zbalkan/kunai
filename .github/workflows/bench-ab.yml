@@ -1,0 +1,181 @@
+# A/B benchmark of all improvements together against main. Temporary, lives
+# on a fork only and is never merged upstream.
+#
+# Both sides are built before any measurement, then run in alternating pairs
+# (base-fix, fix-base, ...) on one CPU kept for the benchmark. Each benchmark
+# runs in its own job on its own runner:
+#   decode        criterion benchmark of EbpfEvent::from_sample (reader)
+#   handle-event  EventConsumer::handle_event on clone events (consumer)
+#   output        the consumer loop draining a full queue, printing every event
+name: Bench A/B
+
+on:
+  push:
+    branches: ["bench/**"]
+
+# a newer push to the same bench branch supersedes a running measurement
+concurrency:
+  group: bench-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  FIX_REF: tmp/combined
+  PAIRS: "4"
+  # events traced per side and scenario when counting syscalls
+  TRACE_EVENTS: "20000"
+
+jobs:
+  ab:
+    # benchmarks support PRs from the fork, upstream CI never runs them
+    if: github.repository != 'kunai-project/kunai'
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - kind: decode
+          - kind: handle-event
+            test: tests::bench_handle_event
+            scenarios: host container
+            warmup_events: "200000"
+            samples: "300"
+            events: "5000"
+          - kind: output
+            test: tests::bench_consume_output
+            scenarios: file stdout
+            warmup_events: "20000"
+            samples: "200"
+            events: "2000"
+    env:
+      KIND: ${{ matrix.kind }}
+      BENCH_TEST: ${{ matrix.test }}
+      SCENARIOS: ${{ matrix.scenarios }}
+      BENCH_WARMUP_EVENTS: ${{ matrix.warmup_events }}
+      BENCH_SAMPLES: ${{ matrix.samples }}
+      BENCH_EVENTS: ${{ matrix.events }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # all branches, as the job merges the improvements
+          fetch-depth: 0
+
+      - name: Install system tools
+        run: |
+          set -euxo pipefail
+          sudo apt update -y
+          sudo apt install -y musl-tools libbpf-dev clang libclang-dev lld strace
+
+      # the kunai crate embeds its eBPF programs, as in ci.yml
+      - name: Install cargo-binstall
+        if: matrix.kind != 'decode'
+        uses: cargo-bins/cargo-binstall@main
+
+      - name: Install Rust tools
+        if: matrix.kind != 'decode'
+        run: |
+          cargo binstall -y bpf-linker
+          rustup toolchain install nightly-x86_64-unknown-linux-gnu
+          rustup component add rust-src --toolchain nightly-x86_64-unknown-linux-gnu
+
+      - name: Record runner
+        # in the log as well, as the step summary is not available through the API
+        run: |
+          {
+            echo "### Runner (${KIND})"
+            echo '```'
+            lscpu | grep -E '^(Model name|CPU\(s\)|Thread\(s\) per core|Hypervisor vendor|L3 cache):'
+            uname -r
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Build baseline and improved executables
+        run: |
+          set -euxo pipefail
+          git config user.name "bench"
+          git config user.email "bench@localhost"
+          # both builds share toolchain, profile and target directory;
+          # the executable keeps its path, so each one is copied out
+          build() {
+            if [ "$KIND" = decode ]; then
+              cargo bench --no-run -p kunai-common --features user --bench decode --message-format=json \
+                | jq -r 'select(.reason == "compiler-artifact" and .executable != null and (.target.kind | index("bench"))) | .executable'
+            else
+              cargo test --release --no-run -p kunai --bin kunai --message-format=json \
+                | jq -r 'select(.reason == "compiler-artifact" and .executable != null and .target.name == "kunai" and .profile.test) | .executable'
+            fi
+          }
+          mkdir -p bench-bin
+          git checkout -q --detach
+          cp "$(build)" bench-bin/base
+          git merge -q --no-edit "origin/$FIX_REF"
+          cp "$(build)" bench-bin/fix
+          rustc -vV > bench-bin/rustc.txt
+          sha256sum bench-bin/base bench-bin/fix | tee bench-bin/sha256.txt
+
+      - name: Run alternating pairs
+        run: |
+          # created here, as ab.sh runs as root and would own it
+          mkdir -p bench-out
+          if [ "$KIND" = decode ]; then
+            sudo scripts/bench/ab.sh bench-bin/base bench-bin/fix bench-out/decode "$PAIRS" -- \
+              --bench --save-baseline '{label}' --warm-up-time 10 --measurement-time 30 \
+              --sample-size 300 --noplot
+          else
+            for scenario in $SCENARIOS; do
+              sudo BENCH_SCENARIO="$scenario" BENCH_WARMUP_EVENTS="$BENCH_WARMUP_EVENTS" \
+                BENCH_SAMPLES="$BENCH_SAMPLES" BENCH_EVENTS="$BENCH_EVENTS" \
+                scripts/bench/ab.sh bench-bin/base bench-bin/fix "bench-out/$scenario" "$PAIRS" -- \
+                --ignored --exact "$BENCH_TEST" --test-threads 1
+            done
+          fi
+
+      - name: Count syscalls
+        if: matrix.kind != 'decode'
+        run: |
+          set -euxo pipefail
+          mkdir -p bench-out/syscalls
+          for scenario in $SCENARIOS; do
+            for side in base fix; do
+              for events in 0 "$TRACE_EVENTS"; do
+                # one sample of the given size, after no warm-up
+                sudo env BENCH_SCENARIO="$scenario" BENCH_OUT_DIR=/tmp BENCH_LABEL=trace \
+                  BENCH_WARMUP_EVENTS=0 BENCH_SAMPLES=1 BENCH_EVENTS="$events" \
+                  strace -f -c -o "bench-out/syscalls/syscalls-$scenario-$side-$events.txt" \
+                  "bench-bin/$side" --ignored --exact "$BENCH_TEST" --test-threads 1
+              done
+            done
+          done
+          sudo chown -R "$(id -u):$(id -g)" bench-out
+
+      - name: Compare pairs
+        run: |
+          {
+            echo "### ${KIND}: ${FIX_REF} against main"
+            echo
+            if [ "$KIND" = decode ]; then
+              echo "${PAIRS} pairs, warm-up 10 s, measurement 30 s, 300 samples per benchmark."
+              echo
+              python3 scripts/bench/compare.py bench-out/decode bench-bin/fix
+            else
+              echo "${PAIRS} pairs; per run ${BENCH_WARMUP_EVENTS} warm-up events, then ${BENCH_SAMPLES} samples of ${BENCH_EVENTS} events."
+              echo
+              dirs=""
+              for scenario in $SCENARIOS; do dirs="$dirs bench-out/$scenario"; done
+              # shellcheck disable=SC2086 # one argument per scenario directory
+              python3 scripts/bench/compare_samples.py $dirs
+              # shellcheck disable=SC2086
+              python3 scripts/bench/syscalls.py bench-out/syscalls "$TRACE_EVENTS" $SCENARIOS
+            fi
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-ab-${{ matrix.kind }}
+          path: |
+            bench-out
+            bench-bin
