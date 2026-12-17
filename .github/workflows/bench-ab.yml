@@ -1,5 +1,9 @@
-# A/B benchmark for one fix branch, run on the same runner in one job.
-# Lives on bench/* branches of a fork only and is never merged upstream.
+# A/B benchmark for one fix branch. Lives on bench/* branches of a fork only
+# and is never merged upstream.
+#
+# Both executables are built before any measurement, then run in alternating
+# pairs (base-fix, fix-base, ...) on one pinned CPU of the same runner, so that
+# both sides share hardware, toolchain, build profile and host drift.
 name: Bench A/B
 
 on:
@@ -13,23 +17,41 @@ on:
       fix_ref:
         description: Branch holding the fix
         default: fix/issue-2-decode-slice-copy
-      rounds:
-        description: Number of A/B rounds
-        default: "2"
+      pairs:
+        description: Alternating base/fix pairs (an even number keeps the order balanced)
+        default: "4"
+      warm_up:
+        description: Criterion warm-up time per benchmark, in seconds
+        default: "10"
+      measurement:
+        description: Criterion measurement time per benchmark, in seconds
+        default: "30"
+      sample_size:
+        description: Criterion samples per benchmark
+        default: "300"
+
+# a newer push to the same bench branch supersedes a running measurement
+concurrency:
+  group: bench-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
-  # per-issue settings: the fix branch and the bench command
   BASE_REF: ${{ inputs.base_ref || 'main' }}
   FIX_REF: ${{ inputs.fix_ref || 'fix/issue-2-decode-slice-copy' }}
-  ROUNDS: ${{ inputs.rounds || '2' }}
-  BENCH_CMD: cargo bench -p kunai-common --features user --bench decode --
+  PAIRS: ${{ inputs.pairs || '4' }}
+  WARM_UP: ${{ inputs.warm_up || '10' }}
+  MEASUREMENT: ${{ inputs.measurement || '30' }}
+  SAMPLE_SIZE: ${{ inputs.sample_size || '300' }}
+  # per-issue setting: the benchmark target to build
+  BENCH_TARGET: -p kunai-common --features user --bench decode
 
 jobs:
   ab:
     # benchmarks support PRs from the fork, upstream CI never runs them
     if: github.repository != 'kunai-project/kunai'
     runs-on: ubuntu-latest
+    timeout-minutes: 150
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -43,34 +65,53 @@ jobs:
           sudo apt update -y
           sudo apt install -y clang libclang-dev
 
-      - name: Run A/B rounds
+      - name: Record runner
+        run: |
+          {
+            echo "### Runner"
+            echo '```'
+            lscpu | grep -E '^(Model name|CPU\(s\)|Thread\(s\) per core|Hypervisor vendor|L3 cache):'
+            uname -r
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build baseline and fix executables
         run: |
           set -euxo pipefail
           git config user.name "bench"
           git config user.email "bench@localhost"
-          bench_head="$(git rev-parse HEAD)"
-          for round in $(seq 1 "$ROUNDS"); do
-            git checkout -q --detach "$bench_head"
-            if [ "$BASE_REF" != main ]; then
-              git merge -q --no-edit "origin/$BASE_REF"
-            fi
-            $BENCH_CMD --save-baseline base | tee "base-$round.txt"
-            git merge -q --no-edit "origin/$FIX_REF"
-            $BENCH_CMD --baseline base | tee "fix-$round.txt"
-          done
+          # both builds share toolchain, profile and target directory;
+          # the executable keeps its path, so each one is copied out
+          build() {
+            cargo bench --no-run $BENCH_TARGET --message-format=json \
+              | jq -r 'select(.reason == "compiler-artifact" and .executable != null and (.target.kind | index("bench"))) | .executable'
+          }
+          mkdir -p bench-bin
+          git checkout -q --detach
+          if [ "$BASE_REF" != main ]; then
+            git merge -q --no-edit "origin/$BASE_REF"
+          fi
+          cp "$(build)" bench-bin/base
+          git merge -q --no-edit "origin/$FIX_REF"
+          cp "$(build)" bench-bin/fix
+          rustc -vV > bench-bin/rustc.txt
+          sha256sum bench-bin/base bench-bin/fix | tee bench-bin/sha256.txt
 
-      - name: Summary
-        if: always()
+      - name: Run alternating pairs
+        run: |
+          sudo scripts/bench/ab.sh bench-bin/base bench-bin/fix bench-out "$PAIRS" -- \
+            --warm-up-time "$WARM_UP" --measurement-time "$MEASUREMENT" \
+            --sample-size "$SAMPLE_SIZE" --noplot
+
+      - name: Compare pairs
         run: |
           {
             echo "### ${FIX_REF} against ${BASE_REF}"
-            for f in fix-*.txt; do
-              echo "#### ${f%.txt}"
-              echo '```'
-              cat "$f"
-              echo '```'
-            done
-          } >> "$GITHUB_STEP_SUMMARY"
+            echo
+            echo "${PAIRS} pairs, warm-up ${WARM_UP} s, measurement ${MEASUREMENT} s, ${SAMPLE_SIZE} samples per benchmark."
+            echo
+            python3 scripts/bench/compare.py bench-out bench-bin/fix
+          } | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Upload reports
         if: always()
@@ -78,6 +119,5 @@ jobs:
         with:
           name: bench-ab
           path: |
-            base-*.txt
-            fix-*.txt
-            target/criterion
+            bench-out
+            bench-bin
