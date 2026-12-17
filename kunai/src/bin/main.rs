@@ -5379,4 +5379,100 @@ mod tests {
         assert_eq!(scans.len(), 1);
         assert_eq!(scans[0]["data"]["scan_error"], serde_json::Value::Null);
     }
+
+    /// Not a test: times the consumer loop draining a full queue for the
+    /// bench workflow, and runs only with `--ignored`. BENCH_OUT_DIR and
+    /// BENCH_LABEL name the result file, BENCH_SCENARIO is `file` or
+    /// `stdout`, and BENCH_WARMUP_EVENTS, BENCH_SAMPLES and BENCH_EVENTS
+    /// size the run. Every event is printed, as with a log-all policy.
+    #[test]
+    #[ignore = "benchmark, run by scripts/bench/ab.sh"]
+    fn bench_consume_output() {
+        use std::os::fd::AsRawFd;
+        use std::time::Instant;
+
+        let size = |name: &str, default: usize| -> usize {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(default)
+        };
+        let warmup = size("BENCH_WARMUP_EVENTS", 20_000);
+        let samples = size("BENCH_SAMPLES", 200);
+        let events = size("BENCH_EVENTS", 2_000);
+        let scenario = std::env::var("BENCH_SCENARIO").unwrap_or_else(|_| "file".into());
+        let out_dir = PathBuf::from(std::env::var("BENCH_OUT_DIR").expect("BENCH_OUT_DIR is set"));
+        let label = std::env::var("BENCH_LABEL").expect("BENCH_LABEL is set");
+
+        // events go to a file truncated before each sample, directly or
+        // through stdout, so that the disk does not fill up
+        let events_file = out_dir.join(format!("{label}.events"));
+        let mut config = Config::default();
+        config.output.path = if scenario == "stdout" {
+            let f = File::create(&events_file).expect("events file is writable");
+            // SAFETY: both descriptors are valid and open; dup2 only
+            // replaces the process' stdout with the events file
+            assert!(unsafe { libc::dup2(f.as_raw_fd(), libc::STDOUT_FILENO) } >= 0);
+            "/dev/stdout".into()
+        } else {
+            events_file.to_string_lossy().into()
+        };
+
+        // live processes with distinct keys, as in a real clone event
+        let task_of = |pid: u32| {
+            let ns: Mnt = Mnt::from_pid(pid).expect("task mount namespace");
+            let mut t = TaskInfo {
+                tgid: pid as i32,
+                pid: pid as i32,
+                tg_uuid: kunai_common::uuid::ProcUuid {
+                    leader_start_time_ns: 0,
+                    random: 0,
+                    tgid: pid as i32,
+                },
+                ..Default::default()
+            };
+            t.namespaces.mnt = Some(ns.inum).into();
+            t
+        };
+        let task = task_of(process::id());
+        let parent = task_of(std::os::unix::process::parent_id());
+        let host_ns: Mnt = Mnt::from_pid(process::id()).expect("own mount namespace");
+
+        // the queue is full when the consumer starts, as under load, and
+        // closed, so that the consumer returns once it is drained
+        let drain = |n: usize| -> Duration {
+            File::create(&events_file).expect("events file is writable");
+            let mut c = event_consumer();
+            c.system_info.mount_ns = host_ns;
+            c.sink.output = EventConsumer::prepare_output(&config).expect("output opens");
+            c.sink.config = config.clone();
+            let (sender, receiver) = mpsc::sync_channel(n);
+            for _ in 0..n {
+                sender
+                    .send(clone_event(task, parent))
+                    .expect("queue has room for every event");
+            }
+            drop(sender);
+            let start = Instant::now();
+            Command::consume(c, receiver);
+            start.elapsed()
+        };
+
+        drain(warmup);
+        let ns_per_event: Vec<f64> = (0..samples)
+            .map(|_| drain(events).as_nanos() as f64 / events as f64)
+            .collect();
+        let _ = fs::remove_file(&events_file);
+
+        fs::write(
+            out_dir.join(format!("{label}.json")),
+            serde_json::json!({
+                "scenario": scenario,
+                "events_per_sample": events,
+                "ns_per_event": ns_per_event,
+            })
+            .to_string(),
+        )
+        .expect("result file is writable");
+    }
 }
