@@ -10,10 +10,12 @@ if [[ "${TRACE-0}" == "1" ]]; then
 fi
 
 usage() {
-    echo "usage: $0 DIST PLAN OUT_DIR"
+    echo "usage: $0 DIST PLAN OUT_DIR [SCENARIO]"
     echo "  DIST     directory with bench-e2e and kunai-<label> builds"
     echo "  PLAN     plan template; builds and CPUs are filled in here"
     echo "  OUT_DIR  BENCH lines are written there"
+    echo "  SCENARIO run only this scenario of the plan, so that a plan can be"
+    echo "           split across machines"
 }
 
 if [[ "${1-}" =~ ^-*h(elp)?$ ]]; then
@@ -29,11 +31,16 @@ fi
 readonly KUNAI_CPUS=2
 
 fill_plan() {
-    local dist=$1 template=$2 plan=$3
-    python3 - "${dist}" "${template}" "${plan}" "${KUNAI_CPUS}" <<'EOF'
+    local dist=$1 template=$2 plan=$3 scenario=$4
+    python3 - "${dist}" "${template}" "${plan}" "${KUNAI_CPUS}" "${scenario}" <<'EOF'
 import json, os, sys
-dist, template, out, kunai_cpus = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+dist, template, out = sys.argv[1], sys.argv[2], sys.argv[3]
+kunai_cpus, scenario = int(sys.argv[4]), sys.argv[5]
 plan = json.load(open(template))
+if scenario:
+    if scenario not in plan["scenarios"]:
+        sys.exit(f"scenario {scenario} is not in the plan")
+    plan["scenarios"] = [scenario]
 n = os.cpu_count()
 if n < kunai_cpus + 1:
     sys.exit(f"needs more than {kunai_cpus} CPUs, has {n}")
@@ -51,22 +58,23 @@ EOF
 }
 
 main() {
-    if [[ $# -ne 3 ]]; then
+    if [[ $# -lt 3 || $# -gt 4 ]]; then
         usage >&2
         exit 1
     fi
-    local dist plan out arch
+    local dist plan out arch tag scenario=${4-}
     dist=$(realpath "$1")
     mkdir -p "$3"
     out=$(realpath "$3")
     arch=$(uname -m)
-    plan="${out}/plan-host-${arch}.json"
-    fill_plan "${dist}" "$(realpath "$2")" "${plan}"
+    tag="${arch}-host${scenario:+-${scenario}}"
+    plan="${out}/plan-${tag}.json"
+    fill_plan "${dist}" "$(realpath "$2")" "${plan}" "${scenario}"
     # arguments are resolved first, as they may be relative to the caller
     cd "$(dirname "$0")"
-    echo "kernel=$(uname -r) arch=${arch} accel=host" | tee "${out}/accel-${arch}-host.txt"
-    "${dist}/bench-e2e" run "${plan}" | tee "${out}/console-${arch}-host.log"
-    grep -E '^BENCH ' "${out}/console-${arch}-host.log" >"${out}/bench-${arch}-host.jsonl" || true
+    echo "kernel=$(uname -r) arch=${arch} accel=host" | tee "${out}/accel-${tag}.txt"
+    "${dist}/bench-e2e" run "${plan}" | tee "${out}/console-${tag}.log"
+    grep -E '^BENCH ' "${out}/console-${tag}.log" >"${out}/bench-${tag}.jsonl" || true
 }
 
 main "$@"

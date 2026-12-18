@@ -1,5 +1,7 @@
 # End-to-end benchmark of the fixes on the CI kernel matrix and on the
-# runners' own kernels. Fork-only, never merged upstream.
+# runners' own kernels. Fork-only, never merged upstream. A run must finish
+# within 40 minutes: builds run in parallel, the host plan is split by
+# scenario, and every job has a timeout that turns an overrun into a failure.
 #
 # Runs only for a push whose head commit message ends with the line
 # [kernel-bench], pushed once the run has been approved. Five kunai builds run in every VM
@@ -26,11 +28,14 @@ env:
 jobs:
   build:
     if: github.repository != 'kunai-project/kunai' && endsWith(github.event.head_commit.message, '[kernel-bench]')
-    name: Build ${{ matrix.arch }}
+    name: Build ${{ matrix.label }} ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
     strategy:
       fail-fast: true
       matrix:
+        arch: [x86_64, aarch64]
+        label: [harness, main, issue-2, issue-3-4, issue-5, combined]
         include:
           - arch: x86_64
             runner: ubuntu-latest
@@ -41,6 +46,24 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+
+      - name: Select the commit
+        id: ref
+        run: |
+          set -euo pipefail
+          case "${{ matrix.label }}" in
+            harness) ref=HEAD ;;
+            main) ref="origin/$BASE_REF" ;;
+            issue-2) ref="origin/$ISSUE_2_REF" ;;
+            issue-3-4) ref="origin/$ISSUE_3_4_REF" ;;
+            issue-5) ref="origin/$ISSUE_5_REF" ;;
+            combined) ref="origin/$COMBINED_REF" ;;
+          esac
+          sha=$(git rev-parse "$ref")
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          git checkout -q --detach "$sha"
+          mkdir -p dist
+          echo "${{ matrix.label }} $ref $sha" | tee "dist/sha-${{ matrix.label }}.txt"
 
       - name: Install system tools
         run: |
@@ -57,40 +80,34 @@ jobs:
           rustup component add rust-src --toolchain nightly
           rustup target add ${{ matrix.arch }}-unknown-linux-musl
 
-      - name: Build the five kunai builds and the harness
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: e2e-${{ matrix.label }}-${{ matrix.arch }}
+
+      - name: Build
         run: |
           set -euxo pipefail
           target=${{ matrix.arch }}-unknown-linux-musl
-          mkdir -p dist
-          bench_sha=$(git rev-parse HEAD)
-          cargo build --release --target "$target" -p kunai --bin bench-e2e
-          cp "target/$target/release/bench-e2e" dist/
-          # exact SHAs, so that the report says what was measured
-          : > dist/shas.txt
-          for spec in "main=$BASE_REF" "issue-2=$ISSUE_2_REF" "issue-3-4=$ISSUE_3_4_REF" \
-                      "issue-5=$ISSUE_5_REF" "combined=$COMBINED_REF"; do
-            label=${spec%%=*}
-            sha=$(git rev-parse "origin/${spec#*=}")
-            echo "$label ${spec#*=} $sha" | tee -a dist/shas.txt
-            git checkout -q --detach "$sha"
+          if [ "${{ matrix.label }}" = harness ]; then
+            cargo build --release --target "$target" -p kunai --bin bench-e2e
+            cp "target/$target/release/bench-e2e" dist/
+          else
             cargo build --release --target "$target" -p kunai --bin kunai
-            cp "target/$target/release/kunai" "dist/kunai-$label"
-          done
-          git checkout -q --detach "$bench_sha"
-          echo "bench $GITHUB_REF_NAME $bench_sha" | tee -a dist/shas.txt
-          sha256sum dist/* | tee dist/sha256.txt
+            cp "target/$target/release/kunai" "dist/kunai-${{ matrix.label }}"
+          fi
 
-      - name: Upload builds
+      - name: Upload build
         uses: actions/upload-artifact@v4
         with:
-          name: dist-${{ matrix.arch }}
+          name: dist-${{ matrix.arch }}-${{ matrix.label }}
           path: dist
 
   kernel:
     needs: build
     name: Kernel ${{ matrix.kernel }} ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 360
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -114,8 +131,9 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          name: dist-${{ matrix.arch }}
+          pattern: dist-${{ matrix.arch }}-*
           path: dist
+          merge-multiple: true
 
       - name: Run the plan in a VM
         run: |
@@ -134,12 +152,16 @@ jobs:
 
   host:
     needs: build
-    name: Host ${{ matrix.arch }}
+    name: Host ${{ matrix.scenario }} ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 360
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
+        arch: [x86_64, aarch64]
+        # one machine per scenario keeps the host plan within the budget;
+        # every machine runs all builds, so builds are never compared across machines
+        scenario: [host, container, account]
         include:
           - arch: x86_64
             runner: ubuntu-latest
@@ -151,25 +173,27 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          name: dist-${{ matrix.arch }}
+          pattern: dist-${{ matrix.arch }}-*
           path: dist
+          merge-multiple: true
 
       - name: Run the plan on the runner's kernel
         run: |
           chmod +x dist/*
-          sudo scripts/bench/e2e/run_host.sh dist scripts/bench/e2e/plan-host.json results
+          sudo scripts/bench/e2e/run_host.sh dist scripts/bench/e2e/plan-host.json results ${{ matrix.scenario }}
 
       - name: Upload results
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: e2e-${{ matrix.arch }}-host
+          name: e2e-${{ matrix.arch }}-host-${{ matrix.scenario }}
           path: results
 
   report:
     needs: [build, kernel, host]
     if: always() && needs.build.result == 'success'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -182,8 +206,9 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          name: dist-x86_64
+          pattern: dist-x86_64-*
           path: dist
+          merge-multiple: true
 
       - name: Report
         # in the log as well, as the step summary is not available through the API
@@ -192,7 +217,7 @@ jobs:
           {
             echo '### Builds'
             echo '```'
-            cat dist/shas.txt
+            cat dist/sha-*.txt
             echo '```'
             python3 scripts/bench/e2e/report.py results
           } | tee -a "$GITHUB_STEP_SUMMARY"
