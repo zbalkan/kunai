@@ -42,5 +42,8 @@
   1
  ],
  "ready_timeout_s": 900,
- "churn_spawns": 50
+ "churn_spawns": 50,
+ "harness_cpus": [
+  4
+ ]
 }
