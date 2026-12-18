@@ -1,0 +1,329 @@
+# Focused follow-up to bench-e2e.yml, for the questions its last run left
+# open. Fork-only, never merged upstream, and within 40 minutes.
+#
+# - Issue 2 against main on kernel 5.4 (x86_64) at the highest load, with
+#   six repetitions instead of two.
+# - Issue 5 against main on both hosts at 1,000 spawns/s, six repetitions.
+# - A perf profile of the consumer thread of the combined build, in the
+#   container scenario at the highest load, run apart from the repetitions so
+#   that perf's own cost does not reach their figures.
+# - The list of ignored tests of the workspace.
+#
+# Runs only for a push whose head commit message ends with the line
+# [kernel-bench-focus], pushed once the run has been approved.
+name: Bench E2E focus
+
+on:
+  push:
+    branches: ["bench/**"]
+
+concurrency:
+  group: bench-e2e-focus-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  BASE_REF: main
+  ISSUE_2_REF: fix/issue-2-decode-slice-copy
+  ISSUE_5_REF: fix/issue-5-flush-when-idle
+  COMBINED_REF: tmp/combined-v2
+
+jobs:
+  build:
+    if: github.repository != 'kunai-project/kunai' && endsWith(github.event.head_commit.message, '[kernel-bench-focus]')
+    name: Build ${{ matrix.label }} ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-latest, label: harness }
+          - { arch: x86_64, runner: ubuntu-latest, label: main }
+          - { arch: x86_64, runner: ubuntu-latest, label: issue-2 }
+          - { arch: x86_64, runner: ubuntu-latest, label: issue-5 }
+          - { arch: x86_64, runner: ubuntu-latest, label: profile }
+          - { arch: aarch64, runner: ubuntu-26.04-arm, label: harness }
+          - { arch: aarch64, runner: ubuntu-26.04-arm, label: main }
+          - { arch: aarch64, runner: ubuntu-26.04-arm, label: issue-5 }
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Select the commit
+        run: |
+          set -euo pipefail
+          case "${{ matrix.label }}" in
+            harness) ref=HEAD ;;
+            main) ref="origin/$BASE_REF" ;;
+            issue-2) ref="origin/$ISSUE_2_REF" ;;
+            issue-5) ref="origin/$ISSUE_5_REF" ;;
+            profile) ref="origin/$COMBINED_REF" ;;
+          esac
+          sha=$(git rev-parse "$ref")
+          git checkout -q --detach "$sha"
+          mkdir -p dist
+          echo "${{ matrix.label }} $ref $sha" | tee "dist/sha-${{ matrix.label }}.txt"
+
+      - name: Install system tools
+        run: |
+          sudo apt update
+          sudo apt install -y libbpf-dev clang lld musl-tools
+
+      - name: Install cargo-binstall
+        uses: cargo-bins/cargo-binstall@main
+
+      - name: Install Rust tools
+        run: |
+          cargo binstall -y bpf-linker
+          rustup toolchain install nightly
+          rustup component add rust-src --toolchain nightly
+          rustup target add ${{ matrix.arch }}-unknown-linux-musl
+
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: e2e-${{ matrix.label }}-${{ matrix.arch }}
+
+      - name: Build
+        run: |
+          set -euxo pipefail
+          target=${{ matrix.arch }}-unknown-linux-musl
+          case "${{ matrix.label }}" in
+            harness)
+              cargo build --release --target "$target" -p kunai --bin bench-e2e
+              cp "target/$target/release/bench-e2e" dist/
+              ;;
+            profile)
+              # symbols and line tables for perf; neither changes the code
+              # generated, so this is the measured combined build
+              CARGO_PROFILE_RELEASE_STRIP=false \
+              CARGO_PROFILE_RELEASE_DEBUG=line-tables-only \
+                cargo build --release --target "$target" -p kunai --bin kunai
+              cp "target/$target/release/kunai" dist/kunai-combined
+              ;;
+            *)
+              cargo build --release --target "$target" -p kunai --bin kunai
+              cp "target/$target/release/kunai" "dist/kunai-${{ matrix.label }}"
+              ;;
+          esac
+
+      - name: Upload build
+        uses: actions/upload-artifact@v4
+        with:
+          # the profile build is kept apart so that no repetition picks it up
+          name: ${{ matrix.label == 'profile' && 'profile' || 'dist' }}-${{ matrix.arch }}-${{ matrix.label }}
+          path: dist
+
+  ignored-tests:
+    if: github.repository != 'kunai-project/kunai' && endsWith(github.event.head_commit.message, '[kernel-bench-focus]')
+    name: List ignored tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install system tools
+        run: |
+          sudo apt update
+          sudo apt install -y libbpf-dev clang lld
+
+      - name: Install cargo-binstall
+        uses: cargo-bins/cargo-binstall@main
+
+      - name: Install Rust tools
+        run: |
+          cargo binstall -y bpf-linker
+          rustup toolchain install nightly
+          rustup component add rust-src --toolchain nightly
+
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: e2e-ignored-tests
+
+      - name: List
+        run: |
+          set -euo pipefail
+          mkdir -p ignored
+          cargo test --all-features -- --list --ignored 2>&1 | tee ignored/list.txt
+
+      - name: Upload list
+        uses: actions/upload-artifact@v4
+        with:
+          name: ignored-tests
+          path: ignored
+
+  kernel:
+    needs: build
+    name: Kernel 5.4 x86_64
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install system tools
+        run: |
+          sudo apt update
+          sudo apt install -y qemu-system-x86 cpio
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-x86_64-*
+          path: dist
+          merge-multiple: true
+
+      - name: Run the plan in a VM
+        run: |
+          rm -f dist/kunai-issue-5
+          sudo scripts/bench/e2e/run_kernel.sh x86_64 5.4 dist scripts/bench/e2e/plan-focus-kernel.json results
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-x86_64-5.4
+          path: results
+
+  host:
+    needs: build
+    name: Host ${{ matrix.scenario }} ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+        scenario: [host, container, account]
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-26.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-${{ matrix.arch }}-*
+          path: dist
+          merge-multiple: true
+
+      - name: Run the plan on the runner's kernel
+        run: |
+          rm -f dist/kunai-issue-2
+          chmod +x dist/*
+          sudo scripts/bench/e2e/run_host.sh dist scripts/bench/e2e/plan-focus-host.json results ${{ matrix.scenario }}
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-${{ matrix.arch }}-host-${{ matrix.scenario }}
+          path: results
+
+  profile:
+    needs: build
+    name: Profile combined consumer x86_64
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install perf
+        run: |
+          sudo apt update
+          sudo apt install -y linux-tools-common "linux-tools-$(uname -r)" \
+            || sudo apt install -y linux-tools-common linux-tools-azure \
+            || sudo apt install -y linux-tools-common linux-tools-generic
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-x86_64-harness
+          path: dist
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: profile-x86_64-profile
+          path: dist
+
+      - name: Profile
+        run: |
+          chmod +x dist/*
+          ls dist
+          sudo scripts/bench/e2e/profile_host.sh dist scripts/bench/e2e/plan-focus-profile.json profile
+
+      - name: Upload profile
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: profile-x86_64-combined
+          path: profile
+
+  report:
+    needs: [build, ignored-tests, kernel, host, profile]
+    if: always() && needs.build.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: e2e-*
+          path: results
+          merge-multiple: true
+
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: profile-x86_64-combined
+          path: profile
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-x86_64-*
+          path: dist
+          merge-multiple: true
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: profile-x86_64-profile
+          path: dist
+
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: ignored-tests
+          path: ignored
+
+      - name: Report
+        # in the log as well, as the step summary is not available through the API
+        shell: bash
+        run: |
+          {
+            echo '### Builds'
+            echo '```'
+            cat dist/sha-*.txt
+            echo '```'
+            python3 scripts/bench/e2e/report.py results
+            echo '### Ignored tests'
+            echo '```'
+            grep -E ': (test|bench)$' ignored/list.txt 2>/dev/null || echo 'list missing'
+            echo '```'
+            echo '### Consumer profile, self time (combined, container, highest load)'
+            echo '```'
+            sed -n '1,80p' profile/self.txt 2>/dev/null || echo 'profile missing'
+            echo '```'
+            echo '### Consumer profile, inclusive time'
+            echo '```'
+            sed -n '1,150p' profile/children.txt 2>/dev/null || echo 'profile missing'
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
