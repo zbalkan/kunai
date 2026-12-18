@@ -1,0 +1,174 @@
+# Profile of the consumer thread of the combined build only, without the
+# repetitions of bench-e2e-focus.yml. Fork-only, never merged upstream.
+#
+# Runs only for a push whose head commit message ends with the line
+# [kernel-bench-profile], pushed once the run has been approved.
+name: Bench E2E profile
+
+on:
+  push:
+    branches: ["bench/**"]
+
+concurrency:
+  group: bench-e2e-profile-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  BASE_REF: main
+  ISSUE_2_REF: fix/issue-2-decode-slice-copy
+  ISSUE_5_REF: fix/issue-5-flush-when-idle
+  COMBINED_REF: tmp/combined-v2
+
+jobs:
+  build:
+    if: github.repository != 'kunai-project/kunai' && endsWith(github.event.head_commit.message, '[kernel-bench-profile]')
+    name: Build ${{ matrix.label }} ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-latest, label: harness }
+          - { arch: x86_64, runner: ubuntu-latest, label: profile }
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Select the commit
+        run: |
+          set -euo pipefail
+          case "${{ matrix.label }}" in
+            harness) ref=HEAD ;;
+            main) ref="origin/$BASE_REF" ;;
+            issue-2) ref="origin/$ISSUE_2_REF" ;;
+            issue-5) ref="origin/$ISSUE_5_REF" ;;
+            profile) ref="origin/$COMBINED_REF" ;;
+          esac
+          sha=$(git rev-parse "$ref")
+          git checkout -q --detach "$sha"
+          mkdir -p dist
+          echo "${{ matrix.label }} $ref $sha" | tee "dist/sha-${{ matrix.label }}.txt"
+
+      - name: Install system tools
+        run: |
+          sudo apt update
+          sudo apt install -y libbpf-dev clang lld musl-tools
+
+      - name: Install cargo-binstall
+        uses: cargo-bins/cargo-binstall@main
+
+      - name: Install Rust tools
+        run: |
+          cargo binstall -y bpf-linker
+          rustup toolchain install nightly
+          rustup component add rust-src --toolchain nightly
+          rustup target add ${{ matrix.arch }}-unknown-linux-musl
+
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: e2e-${{ matrix.label }}-${{ matrix.arch }}
+
+      - name: Build
+        run: |
+          set -euxo pipefail
+          target=${{ matrix.arch }}-unknown-linux-musl
+          case "${{ matrix.label }}" in
+            harness)
+              cargo build --release --target "$target" -p kunai --bin bench-e2e
+              cp "target/$target/release/bench-e2e" dist/
+              ;;
+            profile)
+              # symbols and line tables for perf; neither changes the code
+              # generated, so this is the measured combined build
+              CARGO_PROFILE_RELEASE_STRIP=false \
+              CARGO_PROFILE_RELEASE_DEBUG=line-tables-only \
+                cargo build --release --target "$target" -p kunai --bin kunai
+              cp "target/$target/release/kunai" dist/kunai-combined
+              ;;
+            *)
+              cargo build --release --target "$target" -p kunai --bin kunai
+              cp "target/$target/release/kunai" "dist/kunai-${{ matrix.label }}"
+              ;;
+          esac
+
+      - name: Upload build
+        uses: actions/upload-artifact@v4
+        with:
+          # the profile build is kept apart so that no repetition picks it up
+          name: ${{ matrix.label == 'profile' && 'profile' || 'dist' }}-${{ matrix.arch }}-${{ matrix.label }}
+          path: dist
+
+  profile:
+    needs: build
+    name: Profile combined consumer x86_64
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install perf
+        run: |
+          sudo apt update
+          sudo apt install -y linux-tools-common "linux-tools-$(uname -r)" \
+            || sudo apt install -y linux-tools-common linux-tools-azure \
+            || sudo apt install -y linux-tools-common linux-tools-generic
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-x86_64-harness
+          path: dist
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: profile-x86_64-profile
+          path: dist
+
+      - name: Profile
+        run: |
+          chmod +x dist/*
+          ls dist
+          sudo scripts/bench/e2e/profile_host.sh dist scripts/bench/e2e/plan-focus-profile.json profile
+
+      - name: Upload profile
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: profile-x86_64-combined
+          path: profile
+
+  report:
+    needs: [build, profile]
+    if: always() && needs.build.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: profile-x86_64-combined
+          path: profile
+
+      - name: Report
+        # in the log as well, as the step summary is not available through the API
+        shell: bash
+        run: |
+          {
+            echo '### Run'
+            echo '```'
+            cat profile/bench-*.jsonl 2>/dev/null || echo 'no BENCH line'
+            echo '```'
+            echo '### Consumer profile, self time (combined, container, highest load)'
+            echo '```'
+            sed -n '1,120p' profile/self.txt 2>/dev/null || echo 'profile missing'
+            echo '```'
+            echo '### Consumer profile, inclusive time'
+            echo '```'
+            sed -n '1,250p' profile/children.txt 2>/dev/null || echo 'profile missing'
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"

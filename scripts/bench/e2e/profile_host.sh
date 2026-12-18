@@ -52,9 +52,12 @@ find_perf() {
 
 report() {
     local perf=$1 data=$2 out=$3
-    "${perf}" report -i "${data}" --comm "${THREAD}" --no-children \
-        --sort symbol --percent-limit 0.5 --stdio >"${out}/self.txt" 2>/dev/null
-    "${perf}" report -i "${data}" --comm "${THREAD}" --children \
+    # percentages relative to the consumer's own samples, as perf samples
+    # both of kunai's CPUs and most of their time is not the consumer's
+    "${perf}" report -i "${data}" --comm "${THREAD}" --percentage relative \
+        --no-children --sort dso,symbol --percent-limit 0.5 --stdio \
+        >"${out}/self.txt" 2>/dev/null
+    "${perf}" report -i "${data}" --comm "${THREAD}" --percentage relative --children \
         --sort symbol --percent-limit 2 --stdio -g caller,0.5,callee \
         >"${out}/children.txt" 2>/dev/null
 }
