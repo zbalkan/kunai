@@ -11,9 +11,12 @@ machines are never compared with each other.
 Gates, per build and kernel, all against the base build:
   runs      every run completed
   names     no event of the load carried a wrong user name
-  loss      no more events lost than the base build
-  events    events per spawn of each frequent type within 10% of the base
-  delay     worst output delay at most 200 ms above the base build's
+  capture   at least the base build's share of spawns seen as execve events,
+            less 2 points, as lost events are mostly execve, clone and exit
+  events    events per spawn of each frequent type within 10% of the base,
+            while the base build keeps up (captures 99% of spawns)
+  delay     worst output delay at most 200 ms above the base build's, while
+            the base build keeps up
 Exit status is 1 if any gate fails.
 """
 
@@ -24,6 +27,7 @@ from collections import defaultdict
 from pathlib import Path
 
 EVENTS_TOLERANCE = 0.10
+CAPTURE_MARGIN = 0.02
 FREQUENT_TYPE = 100
 DELAY_MARGIN_MS = 200.0
 THREADS = ("kunai-reader", "kunai-consumer")
@@ -61,6 +65,7 @@ def summarize(runs):
         "spawned": median(r["spawned"] for r in ok),
         "events": median(r["events_total"] for r in ok),
         "lost": max(r["lost"] for r in ok),
+        "capture": median(r["events"].get("execve", 0) / max(r["spawned"], 1) for r in ok),
         "drain_ms": median(r["drain_ms"] for r in ok),
         "delay_max": max(r["delay_ms_max"] for r in ok),
         "delay_p99": median(r["delay_ms_p99"] for r in ok),
@@ -86,15 +91,19 @@ def gates(build, base, runs):
         return failed + (["runs: no completed run"] if build is None else [])
     if build["names_wrong"]:
         failed.append(f"names: {build['names_wrong']} of {build['names_checked']} wrong")
-    if build["lost"] > base["lost"]:
-        failed.append(f"loss: {build['lost']} lost, base {base['lost']}")
-    for t, (rate, total) in base["per_spawn"].items():
-        if total < FREQUENT_TYPE or t == "loss":
+    if build["capture"] < base["capture"] - CAPTURE_MARGIN:
+        failed.append(f"capture: {build['capture']:.2f}, base {base['capture']:.2f}")
+    # with fewer losses, more events of every type reach the output and
+    # wait longer in queues, so counts and delays are only comparable while
+    # the base build keeps up
+    keeps_up = base["capture"] >= 1 - CAPTURE_MARGIN / 2
+    for t, (rate, total) in base["per_spawn"].items() if keeps_up else []:
+        if total < FREQUENT_TYPE or t == "event_loss":
             continue
         got = build["per_spawn"].get(t, (0.0, 0))[0]
         if rate and abs(got / rate - 1) > EVENTS_TOLERANCE:
             failed.append(f"events: {t} {got:.2f}/spawn, base {rate:.2f}")
-    if build["delay_max"] > base["delay_max"] + DELAY_MARGIN_MS:
+    if keeps_up and build["delay_max"] > base["delay_max"] + DELAY_MARGIN_MS:
         failed.append(f"delay: max {build['delay_max']:.0f} ms, base {base['delay_max']:.0f} ms")
     return failed
 
@@ -123,9 +132,9 @@ def main():
         base = summarize(builds.get(base_label, []))
         label = "max" if rate == 0 else f"{rate}/s"
         print(f"## {where} — {scenario}, {label}\n")
-        print("| build | spawned | events | lost | reader ns/event | consumer ns/event "
+        print("| build | spawned | capture | events | lost | reader ns/event | consumer ns/event "
               "| consumer vs base | drain ms | delay p99 ms | delay max ms | names wrong | gates |")
-        print("|---|---|---|---|---|---|---|---|---|---|---|---|")
+        print("|---|---|---|---|---|---|---|---|---|---|---|---|---|")
         effects = {}
         for b in sorted(builds, key=lambda b: (b != base_label, b)):
             s = summarize(builds[b])
@@ -134,12 +143,12 @@ def main():
                 failed = ["runs: base build never completed"]
             verdict[(where, b)] += [f"{scenario} {label}: {f}" for f in failed]
             if s is None:
-                print(f"| {b} | — | — | — | — | — | — | — | — | — | — | {'; '.join(failed)} |")
+                print(f"| {b} |" + " — |" * 11 + f" {'; '.join(failed)} |")
                 continue
             if base and base["kunai-consumer"]:
                 effects[b] = s["kunai-consumer"] / base["kunai-consumer"]
             print(
-                f"| {b} | {s['spawned']:.0f} | {s['events']:.0f} | {s['lost']} "
+                f"| {b} | {s['spawned']:.0f} | {s['capture']:.2f} | {s['events']:.0f} | {s['lost']} "
                 f"| {s['kunai-reader']:.0f} | {s['kunai-consumer']:.0f} "
                 f"| {ratio(s['kunai-consumer'], base and base['kunai-consumer'])} "
                 f"| {s['drain_ms']:.0f} | {s['delay_p99']:.1f} | {s['delay_max']:.1f} "

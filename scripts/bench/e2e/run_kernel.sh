@@ -35,7 +35,8 @@ readonly MAINLINE=https://kernel.ubuntu.com/mainline
 # relative to the repository root, as scripts/ci/test_kernel.sh caches it
 readonly CACHE_ROOT=cache/vmlinuz
 readonly GUEST_MEM=4G
-readonly GUEST_CPUS=4
+# two for kunai, two for the load and one for the harness, see the plans
+readonly GUEST_CPUS=5
 readonly BOOT_TIMEOUT=6h
 
 find_image() {
@@ -105,7 +106,9 @@ main() {
     # arguments are resolved first, as they may be relative to the caller
     cd "$(dirname "$0")/../../.."
     tmp=$(mktemp -d)
-    trap 'rm -rf "${tmp}"' EXIT
+    # expanded now: tmp is local and gone when the trap runs
+    # shellcheck disable=SC2064
+    trap "rm -rf '${tmp}'" EXIT
 
     case "${arch}" in
     x86_64) deb_arch=amd64 ;;

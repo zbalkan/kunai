@@ -18,8 +18,8 @@ use std::{
     collections::BTreeMap,
     ffi::CString,
     fs,
-    io::{Read, Write},
-    os::unix::process::CommandExt,
+    io::{BufRead, BufReader, Read, Write},
+    os::unix::{fs::PermissionsExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -60,6 +60,10 @@ struct Plan {
     workers: usize,
     kunai_cpus: Vec<usize>,
     load_cpus: Vec<usize>,
+    /// CPUs of this program, so that output is stamped on arrival even when
+    /// kunai and the load keep theirs busy; empty to leave it unpinned
+    #[serde(default)]
+    harness_cpus: Vec<usize>,
     ready_timeout_s: u64,
     /// processes spawned by each namespace of the churn scenario
     churn_spawns: u64,
@@ -296,8 +300,15 @@ fn ns_fixtures(tag: &str, user: &str) -> anyhow::Result<()> {
 // ------------------------------------------------------------------ plan --
 
 fn run_plan(plan: &Plan) -> anyhow::Result<()> {
-    let exe = std::env::current_exe()?;
+    if !plan.harness_cpus.is_empty() {
+        pin(&plan.harness_cpus)?;
+    }
     fs::create_dir_all(FIXTURES)?;
+    // the load runs as LOAD_UID, which may not reach where we were started
+    let exe = PathBuf::from(FIXTURES).join("bench-e2e");
+    fs::copy(std::env::current_exe()?, &exe)?;
+    fs::set_permissions(FIXTURES, fs::Permissions::from_mode(0o755))?;
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o755))?;
     host_fixtures("alice")?;
     for scenario in &plan.scenarios {
         for &rate in &plan.rates {
@@ -366,7 +377,7 @@ impl Tail {
         let info = &v["info"];
         let name = info["event"]["name"].as_str().unwrap_or("?").to_string();
         self.total += 1;
-        if name == "loss" {
+        if name == "event_loss" {
             self.lost = self.lost.max(v["data"]["lost"].as_u64().unwrap_or(0));
             self.read_at_loss = self
                 .read_at_loss
@@ -383,7 +394,12 @@ impl Tail {
             self.load_events.push(LoadEvent {
                 utc_ns: utc_ns.unwrap_or(0),
                 mnt: info["task"]["namespaces"]["mnt"].as_u64().unwrap_or(0),
-                user: creds["user"].as_str().unwrap_or("").to_string(),
+                // the name in the task's own user namespace, when it has one
+                user: creds["namespace"]["user"]
+                    .as_str()
+                    .or(creds["user"].as_str())
+                    .unwrap_or("")
+                    .to_string(),
             });
         }
         *self.events.entry(name).or_default() += 1;
@@ -673,8 +689,8 @@ fn cpu_list(cpus: &[usize]) -> String {
 /// (0: as fast as possible) for SECONDS. Prints `spawned N` and, for each
 /// mount namespace used, `ns MNT USER START_NS END_NS`.
 fn load_main(args: &[String]) -> anyhow::Result<()> {
-    if args.first().map(String::as_str) == Some("churn-gen") {
-        return churn_gen(&args[1..]);
+    if args.first().map(String::as_str) == Some("ns-gen") {
+        return ns_gen(&args[1..]);
     }
     let [scenario, rate, seconds, workers, churn_spawns, cpus] = args else {
         bail!("usage: load SCENARIO RATE SECONDS WORKERS CHURN_SPAWNS CPUS");
@@ -697,12 +713,18 @@ fn load_main(args: &[String]) -> anyhow::Result<()> {
             println!("spawned {n}");
         }
         "container" => {
-            private_mount_ns()?;
-            ns_fixtures("container", "carol")?;
-            let start = now_ns();
-            let n = spawn_workers(&exe, workers, interval, deadline, u64::MAX)?;
-            println!("ns {} carol {start} {}", mnt_ns_inum()?, now_ns());
-            println!("spawned {n}");
+            let out = in_user_ns(
+                &exe,
+                &[
+                    "container",
+                    "carol",
+                    &interval.map_or(0, |i| i.as_nanos()).to_string(),
+                    &workers.to_string(),
+                    &u64::MAX.to_string(),
+                    &deadline_ns(deadline).to_string(),
+                ],
+            )?;
+            print!("{out}");
         }
         "churn" => {
             // short-lived namespaces with alternating account files; a
@@ -710,19 +732,22 @@ fn load_main(args: &[String]) -> anyhow::Result<()> {
             let mut total = 0;
             let mut generation = 0u64;
             while Instant::now() < deadline {
-                let user = if generation.is_multiple_of(2) { "dave" } else { "erin" };
-                let mut child = Command::new(&exe)
-                    .args(["load", "churn-gen", user])
-                    .args([&interval.map_or(0, |i| i.as_nanos()).to_string()])
-                    .args([&workers.to_string(), &churn_spawns.to_string()])
-                    .args([&deadline_ns(deadline).to_string()])
-                    .stdout(Stdio::piped())
-                    .spawn()?;
-                let mut out = String::new();
-                if let Some(mut o) = child.stdout.take() {
-                    o.read_to_string(&mut out)?;
-                }
-                child.wait()?;
+                let user = if generation.is_multiple_of(2) {
+                    "dave"
+                } else {
+                    "erin"
+                };
+                let out = in_user_ns(
+                    &exe,
+                    &[
+                        &format!("churn-{generation}"),
+                        user,
+                        &interval.map_or(0, |i| i.as_nanos()).to_string(),
+                        &workers.to_string(),
+                        &churn_spawns.to_string(),
+                        &deadline_ns(deadline).to_string(),
+                    ],
+                )?;
                 for line in out.lines() {
                     if let Some(n) = line.strip_prefix("spawned ") {
                         total += n.parse::<u64>()?;
@@ -789,14 +814,59 @@ fn spawn_workers(
     Ok(total)
 }
 
-/// `load churn-gen USER INTERVAL_NS WORKERS SPAWNS DEADLINE_NS`: one
-/// namespace generation of the churn scenario.
-fn churn_gen(args: &[String]) -> anyhow::Result<()> {
-    let [user, interval, workers, spawns, deadline] = args else {
-        bail!("usage: load churn-gen USER INTERVAL_NS WORKERS SPAWNS DEADLINE_NS");
+/// Runs `load ns-gen ARGS` in a user namespace of its own, mapping every
+/// id to itself, as a container runtime does, and returns its output.
+///
+/// The map is written from here, as only a process of the parent namespace
+/// may map more than its own id.
+fn in_user_ns(exe: &Path, args: &[&str]) -> anyhow::Result<String> {
+    let mut child = Command::new(exe)
+        .args(["load", "ns-gen"])
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut stdout = BufReader::new(child.stdout.take().context("child stdout")?);
+    let mut line = String::new();
+    stdout.read_line(&mut line)?;
+    if line.trim() != "unshared" {
+        let _ = child.wait();
+        bail!("user namespace not created: {line}");
+    }
+    let pid = child.id();
+    fs::write(format!("/proc/{pid}/uid_map"), "0 0 4294967295\n")?;
+    fs::write(format!("/proc/{pid}/gid_map"), "0 0 4294967295\n")?;
+    child
+        .stdin
+        .take()
+        .context("child stdin")?
+        .write_all(b"mapped\n")?;
+    let mut out = String::new();
+    stdout.read_to_string(&mut out)?;
+    if !child.wait()?.success() {
+        bail!("namespace load failed: {out}");
+    }
+    Ok(out)
+}
+
+/// `load ns-gen TAG USER INTERVAL_NS WORKERS SPAWNS DEADLINE_NS`: load in a
+/// user and mount namespace of its own whose account files name
+/// [LOAD_UID] USER, see [in_user_ns].
+fn ns_gen(args: &[String]) -> anyhow::Result<()> {
+    let [tag, user, interval, workers, spawns, deadline] = args else {
+        bail!("usage: load ns-gen TAG USER INTERVAL_NS WORKERS SPAWNS DEADLINE_NS");
     };
+    // SAFETY: plain syscall, while this process has a single thread
+    errno_result(
+        unsafe { libc::unshare(libc::CLONE_NEWUSER) },
+        "unshare user ns",
+    )?;
+    println!("unshared");
+    std::io::stdout().flush()?;
+    let mut mapped = String::new();
+    std::io::stdin().read_line(&mut mapped)?;
     private_mount_ns()?;
-    ns_fixtures(&format!("churn-{}", std::process::id()), user)?;
+    ns_fixtures(&format!("{tag}-{}", std::process::id()), user)?;
     let interval: u64 = interval.parse()?;
     let interval = (interval > 0).then(|| Duration::from_nanos(interval));
     let workers: u64 = workers.parse()?;

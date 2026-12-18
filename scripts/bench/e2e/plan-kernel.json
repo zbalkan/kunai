@@ -1,18 +1,50 @@
 {
  "builds": [
-  {"label": "main", "path": "/builds/kunai-main"},
-  {"label": "issue-2", "path": "/builds/kunai-issue-2"},
-  {"label": "issue-3-4", "path": "/builds/kunai-issue-3-4"},
-  {"label": "issue-5", "path": "/builds/kunai-issue-5"},
-  {"label": "combined", "path": "/builds/kunai-combined"}
+  {
+   "label": "main",
+   "path": "/builds/kunai-main"
+  },
+  {
+   "label": "issue-2",
+   "path": "/builds/kunai-issue-2"
+  },
+  {
+   "label": "issue-3-4",
+   "path": "/builds/kunai-issue-3-4"
+  },
+  {
+   "label": "issue-5",
+   "path": "/builds/kunai-issue-5"
+  },
+  {
+   "label": "combined",
+   "path": "/builds/kunai-combined"
+  }
  ],
- "scenarios": ["host", "container", "churn", "account"],
- "rates": [500, 0],
+ "scenarios": [
+  "host",
+  "container",
+  "churn",
+  "account"
+ ],
+ "rates": [
+  500,
+  0
+ ],
  "seconds": 10,
  "reps": 2,
  "workers": 4,
- "kunai_cpus": [2, 3],
- "load_cpus": [0, 1],
+ "kunai_cpus": [
+  2,
+  3
+ ],
+ "load_cpus": [
+  0,
+  1
+ ],
  "ready_timeout_s": 900,
- "churn_spawns": 50
+ "churn_spawns": 50,
+ "harness_cpus": [
+  4
+ ]
 }

@@ -39,6 +39,9 @@ if n < kunai_cpus + 1:
     sys.exit(f"needs more than {kunai_cpus} CPUs, has {n}")
 plan["kunai_cpus"] = list(range(n - kunai_cpus, n))
 plan["load_cpus"] = list(range(0, n - kunai_cpus))
+# no CPU left for the harness: it shares the load's, so output delays at
+# the highest rates include its own wait
+plan["harness_cpus"] = plan["load_cpus"]
 plan["builds"] = [
     {"label": f[len("kunai-"):], "path": os.path.join(dist, f)}
     for f in sorted(os.listdir(dist)) if f.startswith("kunai-")
