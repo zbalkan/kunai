@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+"""Turns BENCH lines of the end-to-end benchmark into a Markdown report.
+
+Usage: report.py RESULTS_DIR [BASE_LABEL]
+
+RESULTS_DIR holds bench-<arch>-<kernel>.jsonl files (one BENCH line per run)
+and accel-<arch>-<kernel>.txt files. Every build is compared with the base
+build (main by default) on the same kernel, scenario and rate, so kernels and
+machines are never compared with each other.
+
+Gates, per build and kernel, all against the base build:
+  runs      every run completed
+  names     no event of the load carried a wrong user name
+  loss      no more events lost than the base build
+  events    events per spawn of each frequent type within 10% of the base
+  delay     worst output delay at most 200 ms above the base build's
+Exit status is 1 if any gate fails.
+"""
+
+import json
+import statistics
+import sys
+from collections import defaultdict
+from pathlib import Path
+
+EVENTS_TOLERANCE = 0.10
+FREQUENT_TYPE = 100
+DELAY_MARGIN_MS = 200.0
+THREADS = ("kunai-reader", "kunai-consumer")
+
+
+def load(results):
+    runs, accel = [], {}
+    for f in sorted(Path(results).glob("bench-*.jsonl")):
+        for line in f.read_text().splitlines():
+            if line.startswith("BENCH "):
+                r = json.loads(line[len("BENCH "):])
+                r["where"] = f.stem[len("bench-"):]
+                runs.append(r)
+    for f in sorted(Path(results).glob("accel-*.txt")):
+        accel[f.stem[len("accel-"):]] = f.read_text().strip()
+    return runs, accel
+
+
+def per_event(r, thread):
+    events = r["events_total"] or 1
+    return r["cpu_ns"].get(thread, 0) / events
+
+
+def median(values):
+    values = [v for v in values if v is not None]
+    return statistics.median(values) if values else None
+
+
+def summarize(runs):
+    """Median over repetitions of the metrics of one build."""
+    ok = [r for r in runs if not r["error"]]
+    if not ok:
+        return None
+    s = {
+        "spawned": median(r["spawned"] for r in ok),
+        "events": median(r["events_total"] for r in ok),
+        "lost": max(r["lost"] for r in ok),
+        "drain_ms": median(r["drain_ms"] for r in ok),
+        "delay_max": max(r["delay_ms_max"] for r in ok),
+        "delay_p99": median(r["delay_ms_p99"] for r in ok),
+        "names_wrong": sum(r["names_wrong"] for r in ok),
+        "names_checked": sum(r["names_checked"] for r in ok),
+        "per_spawn": {},
+    }
+    for t in THREADS:
+        s[t] = median(per_event(r, t) for r in ok)
+    types = set().union(*(r["events"] for r in ok))
+    for t in types:
+        counts = [r["events"].get(t, 0) for r in ok]
+        spawns = [max(r["spawned"], 1) for r in ok]
+        s["per_spawn"][t] = (statistics.median(c / n for c, n in zip(counts, spawns)), sum(counts))
+    return s
+
+
+def gates(build, base, runs):
+    failed = []
+    if any(r["error"] for r in runs):
+        failed.append("runs: " + "; ".join(sorted({r["error"] for r in runs if r["error"]}))[:200])
+    if build is None or base is None:
+        return failed + (["runs: no completed run"] if build is None else [])
+    if build["names_wrong"]:
+        failed.append(f"names: {build['names_wrong']} of {build['names_checked']} wrong")
+    if build["lost"] > base["lost"]:
+        failed.append(f"loss: {build['lost']} lost, base {base['lost']}")
+    for t, (rate, total) in base["per_spawn"].items():
+        if total < FREQUENT_TYPE or t == "loss":
+            continue
+        got = build["per_spawn"].get(t, (0.0, 0))[0]
+        if rate and abs(got / rate - 1) > EVENTS_TOLERANCE:
+            failed.append(f"events: {t} {got:.2f}/spawn, base {rate:.2f}")
+    if build["delay_max"] > base["delay_max"] + DELAY_MARGIN_MS:
+        failed.append(f"delay: max {build['delay_max']:.0f} ms, base {base['delay_max']:.0f} ms")
+    return failed
+
+
+def ratio(a, b):
+    return f"{a / b:.2f}" if a is not None and b else "—"
+
+
+def main():
+    if len(sys.argv) not in (2, 3):
+        sys.exit(__doc__)
+    base_label = sys.argv[2] if len(sys.argv) == 3 else "main"
+    runs, accel = load(sys.argv[1])
+    groups = defaultdict(lambda: defaultdict(list))
+    for r in runs:
+        groups[(r["where"], r["scenario"], r["rate"])][r["build"]].append(r)
+
+    print("# End-to-end benchmark\n")
+    for where, a in sorted(accel.items()):
+        print(f"- `{where}`: {a}")
+    print()
+
+    verdict = defaultdict(list)
+    interactions = []
+    for (where, scenario, rate), builds in sorted(groups.items()):
+        base = summarize(builds.get(base_label, []))
+        label = "max" if rate == 0 else f"{rate}/s"
+        print(f"## {where} — {scenario}, {label}\n")
+        print("| build | spawned | events | lost | reader ns/event | consumer ns/event "
+              "| consumer vs base | drain ms | delay p99 ms | delay max ms | names wrong | gates |")
+        print("|---|---|---|---|---|---|---|---|---|---|---|---|")
+        effects = {}
+        for b in sorted(builds, key=lambda b: (b != base_label, b)):
+            s = summarize(builds[b])
+            failed = [] if b == base_label else gates(s, base, builds[b])
+            if b == base_label and s is None:
+                failed = ["runs: base build never completed"]
+            verdict[(where, b)] += [f"{scenario} {label}: {f}" for f in failed]
+            if s is None:
+                print(f"| {b} | — | — | — | — | — | — | — | — | — | — | {'; '.join(failed)} |")
+                continue
+            if base and base["kunai-consumer"]:
+                effects[b] = s["kunai-consumer"] / base["kunai-consumer"]
+            print(
+                f"| {b} | {s['spawned']:.0f} | {s['events']:.0f} | {s['lost']} "
+                f"| {s['kunai-reader']:.0f} | {s['kunai-consumer']:.0f} "
+                f"| {ratio(s['kunai-consumer'], base and base['kunai-consumer'])} "
+                f"| {s['drain_ms']:.0f} | {s['delay_p99']:.1f} | {s['delay_max']:.1f} "
+                f"| {s['names_wrong']}/{s['names_checked']} "
+                f"| {'pass' if not failed else '**fail**'} |"
+            )
+        print()
+        parts = [effects.get(b) for b in ("issue-2", "issue-3-4", "issue-5")]
+        if all(parts) and effects.get("combined"):
+            predicted = parts[0] * parts[1] * parts[2]
+            interactions.append((where, scenario, label, predicted, effects["combined"]))
+
+    if interactions:
+        print("## Interaction of the fixes (consumer CPU per event)\n")
+        print("Predicted is the product of each fix's ratio to the base build; a combined "
+              "ratio below the prediction means the fixes help each other.\n")
+        print("| where | scenario | rate | predicted | combined | combined / predicted |")
+        print("|---|---|---|---|---|---|")
+        for where, scenario, label, p, c in interactions:
+            print(f"| {where} | {scenario} | {label} | {p:.2f} | {c:.2f} | {c / p:.2f} |")
+        print()
+
+    print("## Gates\n")
+    print("| where | build | result |")
+    print("|---|---|---|")
+    failed_any = False
+    for (where, b), failures in sorted(verdict.items()):
+        if b == base_label and not failures:
+            continue
+        failed_any |= bool(failures)
+        result = "pass" if not failures else "<br>".join(failures[:6])
+        print(f"| {where} | {b} | {result} |")
+    sys.exit(1 if failed_any else 0)
+
+
+if __name__ == "__main__":
+    main()
