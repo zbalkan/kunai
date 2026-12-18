@@ -1,0 +1,118 @@
+# Preparation tasks for profiling the consumer, see
+# kunai-profiling-ci-tasks.md. Fork-only, never merged upstream.
+#
+# Each task runs only for a push whose head commit message contains its tag,
+# for example [task:T1], pushed once the run has been approved. Every run
+# stays within 20 minutes and prints its results in the log and the step
+# summary.
+name: Bench tasks
+
+on:
+  push:
+    branches: ["bench/**"]
+
+concurrency:
+  group: bench-tasks-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  COMBINED_REF: tmp/combined-v2
+
+jobs:
+  build:
+    if: >-
+      github.repository != 'kunai-project/kunai' && (
+      contains(github.event.head_commit.message, '[task:T1]'))
+    name: Build ${{ matrix.label }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: true
+      matrix:
+        label: [harness, combined]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Select the commit
+        run: |
+          set -euo pipefail
+          case "${{ matrix.label }}" in
+            harness) ref=HEAD ;;
+            combined) ref="origin/$COMBINED_REF" ;;
+          esac
+          sha=$(git rev-parse "$ref")
+          git checkout -q --detach "$sha"
+          mkdir -p dist
+          echo "${{ matrix.label }} $ref $sha" | tee "dist/sha-${{ matrix.label }}.txt"
+
+      - name: Install system tools
+        run: |
+          sudo apt update
+          sudo apt install -y libbpf-dev clang lld musl-tools
+
+      - name: Install cargo-binstall
+        uses: cargo-bins/cargo-binstall@main
+
+      - name: Install Rust tools
+        run: |
+          cargo binstall -y bpf-linker
+          rustup toolchain install nightly
+          rustup component add rust-src --toolchain nightly
+          rustup target add x86_64-unknown-linux-musl
+
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: tasks-${{ matrix.label }}
+
+      - name: Build
+        run: |
+          set -euxo pipefail
+          target=x86_64-unknown-linux-musl
+          if [ "${{ matrix.label }}" = harness ]; then
+            cargo build --release --target "$target" -p kunai --bin bench-e2e
+            cp "target/$target/release/bench-e2e" dist/
+          else
+            cargo build --release --target "$target" -p kunai --bin kunai
+            cp "target/$target/release/kunai" "dist/kunai-${{ matrix.label }}"
+          fi
+
+      - name: Upload build
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.label }}
+          path: dist
+
+  t1:
+    needs: build
+    if: contains(github.event.head_commit.message, '[task:T1]')
+    name: "T1: rule sets load"
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-combined
+          path: dist
+
+      - name: Fetch the rule sets
+        run: scripts/bench/tasks/fetch_rules.sh rules | tee rules-commits.txt
+
+      - name: Load them
+        shell: bash
+        run: |
+          chmod +x dist/kunai-combined
+          {
+            echo '```'
+            cat dist/sha-combined.txt rules-commits.txt
+            echo '```'
+            sudo scripts/bench/tasks/rules_load.sh dist/kunai-combined rules logs
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
