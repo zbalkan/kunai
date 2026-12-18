@@ -23,7 +23,8 @@ jobs:
   build:
     if: >-
       github.repository != 'kunai-project/kunai' && (
-      contains(github.event.head_commit.message, '[task:T1]'))
+      contains(github.event.head_commit.message, '[task:T1]') ||
+      contains(github.event.head_commit.message, '[task:T2]'))
     name: Build ${{ matrix.label }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -115,4 +116,44 @@ jobs:
             echo '```'
             sudo scripts/bench/tasks/rules_load.sh dist/kunai-combined rules logs
           } | tee -a "$GITHUB_STEP_SUMMARY"
+
+  t2:
+    needs: build
+    if: contains(github.event.head_commit.message, '[task:T2]')
+    name: "T2: reference trace"
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install system tools
+        run: |
+          sudo apt update
+          sudo apt install -y python3-yaml openssh-client curl
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-combined
+          path: dist
+
+      - name: Record
+        shell: bash
+        run: |
+          chmod +x dist/kunai-combined
+          {
+            echo '```'
+            cat dist/sha-combined.txt
+            echo "kernel=$(uname -r)"
+            echo '```'
+            sudo scripts/bench/tasks/record_trace.sh dist/kunai-combined trace
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the trace
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: trace-reference
+          path: trace
+          retention-days: 30
 
