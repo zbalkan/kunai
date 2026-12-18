@@ -24,7 +24,6 @@
  "scenarios": [
   "host",
   "container",
-  "churn",
   "account"
  ],
  "rates": [

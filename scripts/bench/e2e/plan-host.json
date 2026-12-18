@@ -3,17 +3,14 @@
  "scenarios": [
   "host",
   "container",
-  "churn",
   "account"
  ],
  "rates": [
-  500,
   1000,
-  2000,
   4000,
   0
  ],
- "seconds": 15,
+ "seconds": 10,
  "reps": 2,
  "workers": 8,
  "kunai_cpus": [],

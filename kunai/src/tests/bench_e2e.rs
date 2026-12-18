@@ -40,6 +40,9 @@ const LOAD_UID: u32 = 1000;
 /// refresh interval plus reorder hold, with margin for slow test VMs
 const NAME_CHANGE_GRACE: Duration = Duration::from_millis(500);
 const OUT_FILE: &str = "/tmp/bench-kunai.json";
+const DRAIN_QUIET: Duration = Duration::from_millis(500);
+const DRAIN_CAP: Duration = Duration::from_secs(10);
+const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 const ERR_FILE: &str = "/tmp/bench-kunai.log";
 const FIXTURES: &str = "/tmp/bench-fixtures";
 
@@ -90,6 +93,9 @@ struct RunResult {
     cpu_ns: BTreeMap<String, u64>,
     reader_wchan: BTreeMap<String, u64>,
     drain_ms: u64,
+    /// the output never went quiet for [DRAIN_QUIET] within [DRAIN_CAP]
+    drain_capped: bool,
+    stop_ms: u64,
     delay_ms_p50: f64,
     delay_ms_p99: f64,
     delay_ms_max: f64,
@@ -406,33 +412,58 @@ impl Tail {
     }
 }
 
-/// Follows the output file of kunai, stamping every line with when it
-/// became readable.
-fn spawn_tailer(stop: Arc<AtomicBool>) -> thread::JoinHandle<anyhow::Result<Tail>> {
+/// Follows the output file of kunai and records when each chunk of it
+/// became readable. Lines are parsed only once the run is over, see
+/// [parse_output], so that following the file stays cheap however many
+/// events kunai writes.
+fn spawn_tailer(stop: Arc<AtomicBool>) -> thread::JoinHandle<anyhow::Result<Vec<(u64, u128)>>> {
     thread::spawn(move || {
-        let mut tail = Tail::default();
+        // (end offset of a chunk, when it was read)
+        let mut arrivals = vec![];
         let mut file = fs::File::open(OUT_FILE)?;
-        let mut pending = String::new();
         let mut buf = vec![0u8; 1 << 16];
+        let mut offset = 0u64;
         loop {
             let n = file.read(&mut buf)?;
             if n == 0 {
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
-                thread::sleep(Duration::from_millis(5));
+                thread::sleep(Duration::from_millis(2));
                 continue;
             }
-            tail.bytes += n as u64;
-            let arrival = now_ns();
-            pending.push_str(&String::from_utf8_lossy(&buf[..n]));
-            while let Some(i) = pending.find('\n') {
-                let line: String = pending.drain(..=i).collect();
-                tail.line(line.trim_end(), arrival);
-            }
+            offset += n as u64;
+            arrivals.push((offset, now_ns()));
         }
-        Ok(tail)
+        Ok(arrivals)
     })
+}
+
+/// Parses the output file, giving each line the time the chunk holding its
+/// end was read.
+fn parse_output(arrivals: &[(u64, u128)]) -> anyhow::Result<Tail> {
+    let mut tail = Tail::default();
+    let mut reader = BufReader::new(fs::File::open(OUT_FILE)?);
+    let mut line = String::new();
+    let (mut offset, mut chunk) = (0u64, 0usize);
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 || !line.ends_with('\n') {
+            break;
+        }
+        offset += n as u64;
+        while chunk < arrivals.len() && arrivals[chunk].0 < offset {
+            chunk += 1;
+        }
+        // lines written after the tailer stopped have no arrival time
+        let Some(&(_, arrival)) = arrivals.get(chunk) else {
+            break;
+        };
+        tail.bytes = offset;
+        tail.line(line.trim_end(), arrival);
+    }
+    Ok(tail)
 }
 
 fn threads(pid: u32) -> Vec<(u32, String)> {
@@ -478,7 +509,7 @@ fn wait_ready(exe: &Path, timeout: Duration) -> anyhow::Result<Duration> {
 fn stop_kunai(child: &mut Child) {
     // SAFETY: plain syscall to our child
     unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + STOP_TIMEOUT;
     while Instant::now() < deadline {
         if let Ok(Some(_)) = child.try_wait() {
             return;
@@ -510,7 +541,9 @@ fn run_one(plan: &Plan, exe: &Path, build: &Build, r: &mut RunResult) -> anyhow:
     let pid = kunai.id();
 
     let res = measure(plan, exe, pid, r);
+    let stopping = Instant::now();
     stop_kunai(&mut kunai);
+    r.stop_ms = stopping.elapsed().as_millis() as u64;
     if res.is_err() {
         let log = fs::read_to_string(ERR_FILE).unwrap_or_default();
         let tail: Vec<&str> = log.lines().rev().take(5).collect();
@@ -581,12 +614,11 @@ fn measure(plan: &Plan, exe: &Path, pid: u32, r: &mut RunResult) -> anyhow::Resu
         bail!("load failed: {load_out}");
     }
 
-    // drained once the output stops growing for a second
+    // drained once the output stops growing for a while; other processes
+    // of the machine keep it from ever stopping completely, hence the cap
     let drain_start = Instant::now();
     let mut last = (fs::metadata(OUT_FILE)?.len(), Instant::now());
-    while last.1.elapsed() < Duration::from_secs(1)
-        && drain_start.elapsed() < Duration::from_secs(120)
-    {
+    while last.1.elapsed() < DRAIN_QUIET && drain_start.elapsed() < DRAIN_CAP {
         thread::sleep(Duration::from_millis(20));
         let len = fs::metadata(OUT_FILE)?.len();
         if len != last.0 {
@@ -594,9 +626,11 @@ fn measure(plan: &Plan, exe: &Path, pid: u32, r: &mut RunResult) -> anyhow::Resu
         }
     }
     r.drain_ms = last.1.saturating_duration_since(drain_start).as_millis() as u64;
+    r.drain_capped = drain_start.elapsed() >= DRAIN_CAP;
 
     stop_tail.store(true, Ordering::Relaxed);
-    let tail = tailer.join().map_err(|_| anyhow!("tailer panicked"))??;
+    let arrivals = tailer.join().map_err(|_| anyhow!("tailer panicked"))??;
+    let tail = parse_output(&arrivals)?;
 
     let timeline = parse_load_output(&load_out, &mut r.spawned)?;
     r.cpu_ns = cpu_after

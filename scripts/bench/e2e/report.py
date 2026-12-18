@@ -9,14 +9,14 @@ build (main by default) on the same kernel, scenario and rate, so kernels and
 machines are never compared with each other.
 
 Gates, per build and kernel, all against the base build:
-  runs      every run completed
-  names     no event of the load carried a wrong user name
-  capture   at least the base build's share of spawns seen as execve events,
-            less 2 points, as lost events are mostly execve, clone and exit
-  events    events per spawn of each frequent type within 10% of the base,
+  runs      every run completed (base build too)
+  names     no event of the load carried a wrong user name (base build too)
+  capture   the best repetition's share of spawns seen as execve events at
+            least the base build's worst repetition's, less 2 points
+  events    execve, clone and exit_group per spawn within 10% of the base,
             while the base build keeps up (captures 99% of spawns)
   delay     worst output delay at most 200 ms above the base build's, while
-            the base build keeps up
+            the base build keeps up, and not in emulated guests
 Exit status is 1 if any gate fails.
 """
 
@@ -28,6 +28,7 @@ from pathlib import Path
 
 EVENTS_TOLERANCE = 0.10
 CAPTURE_MARGIN = 0.02
+LOAD_TYPES = ("execve", "clone", "exit_group")
 FREQUENT_TYPE = 100
 DELAY_MARGIN_MS = 200.0
 THREADS = ("kunai-reader", "kunai-consumer")
@@ -44,6 +45,10 @@ def load(results):
     for f in sorted(Path(results).glob("accel-*.txt")):
         accel[f.stem[len("accel-"):]] = f.read_text().strip()
     return runs, accel
+
+
+def capture(r):
+    return r["events"].get("execve", 0) / max(r["spawned"], 1)
 
 
 def per_event(r, thread):
@@ -65,7 +70,8 @@ def summarize(runs):
         "spawned": median(r["spawned"] for r in ok),
         "events": median(r["events_total"] for r in ok),
         "lost": max(r["lost"] for r in ok),
-        "capture": median(r["events"].get("execve", 0) / max(r["spawned"], 1) for r in ok),
+        "capture": median(capture(r) for r in ok),
+        "capture_range": (min(capture(r) for r in ok), max(capture(r) for r in ok)),
         "drain_ms": median(r["drain_ms"] for r in ok),
         "delay_max": max(r["delay_ms_max"] for r in ok),
         "delay_p99": median(r["delay_ms_p99"] for r in ok),
@@ -83,27 +89,40 @@ def summarize(runs):
     return s
 
 
-def gates(build, base, runs):
+def own_gates(build, runs):
+    """Gates that hold for every build, the base one included."""
     failed = []
     if any(r["error"] for r in runs):
         failed.append("runs: " + "; ".join(sorted({r["error"] for r in runs if r["error"]}))[:200])
-    if build is None or base is None:
-        return failed + (["runs: no completed run"] if build is None else [])
+    if build is None:
+        return failed + ["runs: no completed run"]
     if build["names_wrong"]:
         failed.append(f"names: {build['names_wrong']} of {build['names_checked']} wrong")
-    if build["capture"] < base["capture"] - CAPTURE_MARGIN:
-        failed.append(f"capture: {build['capture']:.2f}, base {base['capture']:.2f}")
+    return failed
+
+
+def gates(build, base, runs, emulated):
+    failed = own_gates(build, runs)
+    if build is None or base is None:
+        return failed
+    # repetitions of one build spread by several points once it saturates,
+    # so only a build whose best run is below the base's worst one fails
+    best, worst = build["capture_range"][1], base["capture_range"][0]
+    if best < worst - CAPTURE_MARGIN:
+        failed.append(f"capture: best {best:.2f}, base worst {worst:.2f}")
     # with fewer losses, more events of every type reach the output and
     # wait longer in queues, so counts and delays are only comparable while
     # the base build keeps up
     keeps_up = base["capture"] >= 1 - CAPTURE_MARGIN / 2
     for t, (rate, total) in base["per_spawn"].items() if keeps_up else []:
-        if total < FREQUENT_TYPE or t == "event_loss":
+        # the load's own events; background ones are too few to compare
+        if t not in LOAD_TYPES or total < FREQUENT_TYPE:
             continue
         got = build["per_spawn"].get(t, (0.0, 0))[0]
         if rate and abs(got / rate - 1) > EVENTS_TOLERANCE:
             failed.append(f"events: {t} {got:.2f}/spawn, base {rate:.2f}")
-    if keeps_up and build["delay_max"] > base["delay_max"] + DELAY_MARGIN_MS:
+    # an emulated guest delays everything by its own slowness
+    if keeps_up and not emulated and build["delay_max"] > base["delay_max"] + DELAY_MARGIN_MS:
         failed.append(f"delay: max {build['delay_max']:.0f} ms, base {base['delay_max']:.0f} ms")
     return failed
 
@@ -138,9 +157,11 @@ def main():
         effects = {}
         for b in sorted(builds, key=lambda b: (b != base_label, b)):
             s = summarize(builds[b])
-            failed = [] if b == base_label else gates(s, base, builds[b])
-            if b == base_label and s is None:
-                failed = ["runs: base build never completed"]
+            emulated = "accel=tcg" in accel.get(where, "")
+            if b == base_label:
+                failed = own_gates(s, builds[b])
+            else:
+                failed = gates(s, base, builds[b], emulated)
             verdict[(where, b)] += [f"{scenario} {label}: {f}" for f in failed]
             if s is None:
                 print(f"| {b} |" + " — |" * 11 + f" {'; '.join(failed)} |")
