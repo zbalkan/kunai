@@ -397,7 +397,7 @@ impl Tail {
                 // the name in the task's own user namespace, when it has one
                 user: creds["namespace"]["user"]
                     .as_str()
-                    .or(creds["user"].as_str())
+                    .or_else(|| creds["user"].as_str())
                     .unwrap_or("")
                     .to_string(),
             });
