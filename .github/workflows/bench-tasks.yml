@@ -18,6 +18,13 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   COMBINED_REF: tmp/combined-v2
+  # run whose T2 job recorded the reference trace that T3 replays
+  TRACE_RUN_ID: "50353266295"
+
+permissions:
+  contents: read
+  # to download the reference trace of another run
+  actions: read
 
 jobs:
   build:
@@ -25,6 +32,7 @@ jobs:
       github.repository != 'kunai-project/kunai' && (
       contains(github.event.head_commit.message, '[task:T1]') ||
       contains(github.event.head_commit.message, '[task:T2]') ||
+      contains(github.event.head_commit.message, '[task:T3]') ||
       contains(github.event.head_commit.message, '[task:T4]'))
     name: Build ${{ matrix.label }}
     runs-on: ubuntu-latest
@@ -200,3 +208,46 @@ jobs:
             echo '```'
             python3 scripts/bench/tasks/summarize_workloads.py results
           } | tee -a "$GITHUB_STEP_SUMMARY"
+
+  t3:
+    needs: build
+    if: contains(github.event.head_commit.message, '[task:T3]')
+    name: "T3: rule replay"
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install system tools
+        run: |
+          sudo apt update
+          sudo apt install -y python3-yaml
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-combined
+          path: dist
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: trace-reference
+          path: trace
+          run-id: ${{ env.TRACE_RUN_ID }}
+          github-token: ${{ github.token }}
+
+      - name: Fetch the rule sets
+        run: scripts/bench/tasks/fetch_rules.sh rules | tee rules-commits.txt
+
+      - name: Replay
+        shell: bash
+        run: |
+          chmod +x dist/kunai-combined
+          {
+            echo '```'
+            cat dist/sha-combined.txt rules-commits.txt
+            echo "trace from run $TRACE_RUN_ID"
+            echo '```'
+            sudo scripts/bench/tasks/replay_rules.sh dist/kunai-combined rules trace/trace.json.gz replay
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
