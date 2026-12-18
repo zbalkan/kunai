@@ -1,0 +1,815 @@
+//! End-to-end benchmark of kunai builds under an exec load, on a fork only.
+//!
+//! The same program runs in three roles:
+//! - as `/init` of a test VM, it prepares the system, runs the plan found at
+//!   `/plan.json`, prints one `BENCH {json}` line per run on the console and
+//!   powers the VM off;
+//! - as `bench-e2e run PLAN` on a host, as root, it runs the plan in a mount
+//!   namespace of its own and prints the same lines;
+//! - as `bench-e2e load ...` or `bench-e2e true`, it is the load the runs
+//!   measure.
+//!
+//! Every run starts one kunai build, waits until it reports events, applies
+//! the load of a scenario, and records what kunai did: events per type, lost
+//! events, CPU time of its threads, where its reader waited, how late events
+//! reached the output, and whether user names were right.
+
+use std::{
+    collections::BTreeMap,
+    ffi::CString,
+    fs,
+    io::{Read, Write},
+    os::unix::process::CommandExt,
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{Context, anyhow, bail};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// uid the load runs as, so that its events carry a name kunai resolves
+const LOAD_UID: u32 = 1000;
+/// longest time after an account file change before names must follow:
+/// refresh interval plus reorder hold, with margin for slow test VMs
+const NAME_CHANGE_GRACE: Duration = Duration::from_millis(500);
+const OUT_FILE: &str = "/tmp/bench-kunai.json";
+const ERR_FILE: &str = "/tmp/bench-kunai.log";
+const FIXTURES: &str = "/tmp/bench-fixtures";
+
+#[derive(Debug, Clone, Deserialize)]
+struct Build {
+    label: String,
+    path: PathBuf,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct Plan {
+    builds: Vec<Build>,
+    scenarios: Vec<String>,
+    /// total spawns per second, 0 for as fast as possible
+    rates: Vec<u64>,
+    seconds: u64,
+    reps: usize,
+    workers: usize,
+    kunai_cpus: Vec<usize>,
+    load_cpus: Vec<usize>,
+    ready_timeout_s: u64,
+    /// processes spawned by each namespace of the churn scenario
+    churn_spawns: u64,
+}
+
+#[derive(Debug, Default, Serialize)]
+struct RunResult {
+    kernel: String,
+    arch: String,
+    build: String,
+    scenario: String,
+    rate: u64,
+    rep: usize,
+    position: usize,
+    error: Option<String>,
+    ready_ms: u64,
+    spawned: u64,
+    load_ms: u64,
+    events: BTreeMap<String, u64>,
+    events_total: u64,
+    /// highest cumulative counts of loss events
+    lost: u64,
+    read_at_loss: u64,
+    cpu_ns: BTreeMap<String, u64>,
+    reader_wchan: BTreeMap<String, u64>,
+    drain_ms: u64,
+    delay_ms_p50: f64,
+    delay_ms_p99: f64,
+    delay_ms_max: f64,
+    names_checked: u64,
+    names_wrong: u64,
+    wrong_examples: Vec<String>,
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let res = match args.get(1).map(String::as_str) {
+        Some("true") => return,
+        Some("load") => load_main(&args[2..]),
+        Some("run") => args
+            .get(2)
+            .ok_or_else(|| anyhow!("usage: bench-e2e run PLAN"))
+            .and_then(|p| host_main(Path::new(p))),
+        _ if std::process::id() == 1 => {
+            let res = vm_main();
+            if let Err(e) = &res {
+                println!("BENCH-FAILURE {e:#}");
+            }
+            let _ = std::io::stdout().flush();
+            // SAFETY: as init, powering off is how the VM ends
+            unsafe { libc::reboot(libc::LINUX_REBOOT_CMD_POWER_OFF) };
+            res
+        }
+        _ => Err(anyhow!("usage: bench-e2e run PLAN | load ... | true")),
+    };
+    if let Err(e) = res {
+        eprintln!("bench-e2e: {e:#}");
+        std::process::exit(1);
+    }
+}
+
+// ---------------------------------------------------------------- system --
+
+fn errno_result(ret: libc::c_int, what: &str) -> anyhow::Result<()> {
+    if ret == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error()).context(what.to_string())
+    }
+}
+
+fn mount(src: &str, target: &str, fstype: &str, flags: libc::c_ulong) -> anyhow::Result<()> {
+    fs::create_dir_all(target).ok();
+    let (s, t, f) = (
+        CString::new(src)?,
+        CString::new(target)?,
+        CString::new(fstype)?,
+    );
+    // SAFETY: valid C strings, null data
+    let ret = unsafe { libc::mount(s.as_ptr(), t.as_ptr(), f.as_ptr(), flags, std::ptr::null()) };
+    errno_result(ret, &format!("mount {fstype} on {target}"))
+}
+
+fn bind(src: &str, target: &str) -> anyhow::Result<()> {
+    mount(src, target, "none", libc::MS_BIND)
+}
+
+fn private_mount_ns() -> anyhow::Result<()> {
+    // SAFETY: plain syscalls
+    errno_result(
+        unsafe { libc::unshare(libc::CLONE_NEWNS) },
+        "unshare mount ns",
+    )?;
+    let root = CString::new("/")?;
+    let ret = unsafe {
+        libc::mount(
+            std::ptr::null(),
+            root.as_ptr(),
+            std::ptr::null(),
+            libc::MS_REC | libc::MS_PRIVATE,
+            std::ptr::null(),
+        )
+    };
+    errno_result(ret, "make mounts private")
+}
+
+fn pin(cpus: &[usize]) -> std::io::Result<()> {
+    // SAFETY: zeroed cpu_set_t is a valid empty set
+    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    for &c in cpus {
+        unsafe { libc::CPU_SET(c, &mut set) };
+    }
+    let ret = unsafe { libc::sched_setaffinity(0, std::mem::size_of_val(&set), &set) };
+    if ret == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+fn now_ns() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos()
+}
+
+fn kernel_release() -> String {
+    fs::read_to_string("/proc/sys/kernel/osrelease")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+}
+
+fn mnt_ns_inum() -> anyhow::Result<u64> {
+    let link = fs::read_link("/proc/self/ns/mnt")?;
+    let s = link.to_string_lossy();
+    s.trim_start_matches("mnt:[")
+        .trim_end_matches(']')
+        .parse()
+        .context("mnt ns inode")
+}
+
+fn vm_main() -> anyhow::Result<()> {
+    mount("none", "/proc", "proc", 0)?;
+    mount("none", "/sys", "sysfs", 0)?;
+    mount("none", "/sys/kernel/tracing", "tracefs", 0)?;
+    mount("none", "/sys/kernel/security", "securityfs", 0)?;
+    mount("none", "/sys/kernel/debug", "debugfs", 0).ok();
+    mount("none", "/dev", "devtmpfs", 0)?;
+    mount("none", "/tmp", "tmpfs", 0)?;
+    let rl = libc::rlimit {
+        rlim_cur: libc::RLIM_INFINITY,
+        rlim_max: libc::RLIM_INFINITY,
+    };
+    // SAFETY: valid rlimit; old kernels charge bpf maps to locked memory
+    errno_result(
+        unsafe { libc::setrlimit(libc::RLIMIT_MEMLOCK, &rl) },
+        "memlock",
+    )?;
+    fs::create_dir_all("/etc")?;
+    fs::write("/etc/machine-id", "0123456789abcdef0123456789abcdef\n")?;
+    fs::write("/etc/hostname", "bench\n")?;
+    let plan = read_plan(Path::new("/plan.json"))?;
+    println!(
+        "BENCH-START kernel={} kvm={}",
+        kernel_release(),
+        Path::new("/dev/kvm").exists()
+    );
+    run_plan(&plan)
+}
+
+fn host_main(plan: &Path) -> anyhow::Result<()> {
+    // SAFETY: plain syscall
+    if unsafe { libc::geteuid() } != 0 {
+        bail!("must run as root");
+    }
+    let plan = read_plan(plan)?;
+    // account fixtures replace the host's, in our namespace only
+    private_mount_ns()?;
+    run_plan(&plan)
+}
+
+fn read_plan(path: &Path) -> anyhow::Result<Plan> {
+    let plan: Plan = serde_json::from_slice(&fs::read(path)?).context("plan")?;
+    if plan.builds.is_empty() || plan.reps == 0 || plan.workers == 0 {
+        bail!("plan needs builds, reps and workers");
+    }
+    Ok(plan)
+}
+
+// -------------------------------------------------------------- fixtures --
+
+fn passwd(user: &str) -> String {
+    format!("root:x:0:0:root:/root:/bin/sh\n{user}:x:{LOAD_UID}:{LOAD_UID}::/home/{user}:/bin/sh\n")
+}
+
+fn group(name: &str) -> String {
+    format!("root:x:0:\n{name}:x:{LOAD_UID}:\n")
+}
+
+/// Account files of the namespace the plan runs in, bind-mounted so that a
+/// rewrite in place shows through.
+fn host_fixtures(user: &str) -> anyhow::Result<()> {
+    fs::create_dir_all(FIXTURES)?;
+    for (name, content) in [("passwd", passwd(user)), ("group", group(user))] {
+        let fixture = format!("{FIXTURES}/host-{name}");
+        fs::write(&fixture, content)?;
+        let target = format!("/etc/{name}");
+        if !Path::new(&target).exists() {
+            fs::write(&target, "")?;
+        }
+        bind(&fixture, &target)?;
+    }
+    Ok(())
+}
+
+fn set_host_user(user: &str) -> anyhow::Result<()> {
+    // in place, as the bind mount points to this inode
+    fs::write(format!("{FIXTURES}/host-passwd"), passwd(user))?;
+    Ok(())
+}
+
+/// Gives the calling process (already in a mount namespace of its own) the
+/// account files of `user`.
+fn ns_fixtures(tag: &str, user: &str) -> anyhow::Result<()> {
+    for (name, content) in [("passwd", passwd(user)), ("group", group(user))] {
+        let fixture = format!("{FIXTURES}/{tag}-{name}");
+        fs::write(&fixture, content)?;
+        bind(&fixture, &format!("/etc/{name}"))?;
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------------ plan --
+
+fn run_plan(plan: &Plan) -> anyhow::Result<()> {
+    let exe = std::env::current_exe()?;
+    fs::create_dir_all(FIXTURES)?;
+    host_fixtures("alice")?;
+    for scenario in &plan.scenarios {
+        for &rate in &plan.rates {
+            for rep in 0..plan.reps {
+                // odd repetitions run in reverse, so that every build has the
+                // same mean position and linear drift favours none
+                let mut order: Vec<&Build> = plan.builds.iter().collect();
+                if !rep.is_multiple_of(2) {
+                    order.reverse();
+                }
+                for (position, build) in order.into_iter().enumerate() {
+                    set_host_user("alice")?;
+                    let mut r = RunResult {
+                        kernel: kernel_release(),
+                        arch: std::env::consts::ARCH.into(),
+                        build: build.label.clone(),
+                        scenario: scenario.clone(),
+                        rate,
+                        rep,
+                        position,
+                        ..Default::default()
+                    };
+                    if let Err(e) = run_one(plan, &exe, build, &mut r) {
+                        r.error = Some(format!("{e:#}"));
+                    }
+                    println!("BENCH {}", serde_json::to_string(&r)?);
+                    let _ = std::io::stdout().flush();
+                }
+            }
+        }
+    }
+    println!("BENCH-DONE");
+    Ok(())
+}
+
+// --------------------------------------------------------------- one run --
+
+/// Event of the load, kept to check its user name once the run is over.
+struct LoadEvent {
+    utc_ns: u128,
+    mnt: u64,
+    user: String,
+}
+
+#[derive(Default)]
+struct Tail {
+    events: BTreeMap<String, u64>,
+    total: u64,
+    lost: u64,
+    read_at_loss: u64,
+    delays_ms: Vec<f64>,
+    load_events: Vec<LoadEvent>,
+    bytes: u64,
+}
+
+fn parse_utc_ns(s: &str) -> Option<u128> {
+    let t = chrono::DateTime::parse_from_rfc3339(s).ok()?;
+    Some(t.timestamp_nanos_opt()? as u128)
+}
+
+impl Tail {
+    fn line(&mut self, line: &str, arrival_ns: u128) {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            return;
+        };
+        let info = &v["info"];
+        let name = info["event"]["name"].as_str().unwrap_or("?").to_string();
+        self.total += 1;
+        if name == "loss" {
+            self.lost = self.lost.max(v["data"]["lost"].as_u64().unwrap_or(0));
+            self.read_at_loss = self
+                .read_at_loss
+                .max(v["data"]["read"].as_u64().unwrap_or(0));
+        }
+        let utc_ns = info["utc_time"].as_str().and_then(parse_utc_ns);
+        if let Some(t) = utc_ns
+            && arrival_ns > t
+        {
+            self.delays_ms.push((arrival_ns - t) as f64 / 1e6);
+        }
+        let creds = &info["task"]["creds"]["effective"];
+        if name == "execve" && creds["uid"].as_u64() == Some(LOAD_UID as u64) {
+            self.load_events.push(LoadEvent {
+                utc_ns: utc_ns.unwrap_or(0),
+                mnt: info["task"]["namespaces"]["mnt"].as_u64().unwrap_or(0),
+                user: creds["user"].as_str().unwrap_or("").to_string(),
+            });
+        }
+        *self.events.entry(name).or_default() += 1;
+    }
+}
+
+/// Follows the output file of kunai, stamping every line with when it
+/// became readable.
+fn spawn_tailer(stop: Arc<AtomicBool>) -> thread::JoinHandle<anyhow::Result<Tail>> {
+    thread::spawn(move || {
+        let mut tail = Tail::default();
+        let mut file = fs::File::open(OUT_FILE)?;
+        let mut pending = String::new();
+        let mut buf = vec![0u8; 1 << 16];
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+            tail.bytes += n as u64;
+            let arrival = now_ns();
+            pending.push_str(&String::from_utf8_lossy(&buf[..n]));
+            while let Some(i) = pending.find('\n') {
+                let line: String = pending.drain(..=i).collect();
+                tail.line(line.trim_end(), arrival);
+            }
+        }
+        Ok(tail)
+    })
+}
+
+fn threads(pid: u32) -> Vec<(u32, String)> {
+    let Ok(dir) = fs::read_dir(format!("/proc/{pid}/task")) else {
+        return vec![];
+    };
+    dir.filter_map(|e| {
+        let tid: u32 = e.ok()?.file_name().to_str()?.parse().ok()?;
+        let comm = fs::read_to_string(format!("/proc/{pid}/task/{tid}/comm")).ok()?;
+        Some((tid, comm.trim().to_string()))
+    })
+    .collect()
+}
+
+/// CPU time of every thread of `pid`, by thread name.
+fn thread_cpu_ns(pid: u32) -> BTreeMap<String, u64> {
+    let mut out = BTreeMap::new();
+    for (tid, comm) in threads(pid) {
+        let ns = fs::read_to_string(format!("/proc/{pid}/task/{tid}/schedstat"))
+            .ok()
+            .and_then(|s| s.split_whitespace().next()?.parse::<u64>().ok())
+            .unwrap_or(0);
+        *out.entry(comm).or_default() += ns;
+    }
+    out
+}
+
+fn wait_ready(exe: &Path, timeout: Duration) -> anyhow::Result<Duration> {
+    let start = Instant::now();
+    while start.elapsed() < timeout {
+        // a spawn makes events once the probes are attached
+        Command::new(exe).arg("true").status().ok();
+        if fs::metadata(OUT_FILE).map(|m| m.len()).unwrap_or(0) > 0 {
+            // let start-up events go through before measuring
+            thread::sleep(Duration::from_secs(1));
+            return Ok(start.elapsed());
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+    bail!("kunai produced no event within {timeout:?}, see {ERR_FILE}")
+}
+
+fn stop_kunai(child: &mut Child) {
+    // SAFETY: plain syscall to our child
+    unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
+        if let Ok(Some(_)) = child.try_wait() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn percentile(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let i = ((sorted.len() - 1) as f64 * p).round() as usize;
+    sorted[i]
+}
+
+fn run_one(plan: &Plan, exe: &Path, build: &Build, r: &mut RunResult) -> anyhow::Result<()> {
+    let _ = fs::remove_file(OUT_FILE);
+    let out = fs::File::create(OUT_FILE)?;
+    let err = fs::File::create(ERR_FILE)?;
+    let kunai_cpus = plan.kunai_cpus.clone();
+    let mut kunai = Command::new(&build.path);
+    kunai.arg("run").stdout(out).stderr(err);
+    // SAFETY: only async-signal-safe work between fork and exec
+    unsafe { kunai.pre_exec(move || pin(&kunai_cpus)) };
+    let mut kunai = kunai.spawn().context("starting kunai")?;
+    let pid = kunai.id();
+
+    let res = measure(plan, exe, pid, r);
+    stop_kunai(&mut kunai);
+    if res.is_err() {
+        let log = fs::read_to_string(ERR_FILE).unwrap_or_default();
+        let tail: Vec<&str> = log.lines().rev().take(5).collect();
+        println!("BENCH-LOG {} {:?}", build.label, tail);
+    }
+    let _ = fs::remove_file(OUT_FILE);
+    res
+}
+
+fn measure(plan: &Plan, exe: &Path, pid: u32, r: &mut RunResult) -> anyhow::Result<()> {
+    r.ready_ms = wait_ready(exe, Duration::from_secs(plan.ready_timeout_s))?.as_millis() as u64;
+
+    let stop_tail = Arc::new(AtomicBool::new(false));
+    let tailer = spawn_tailer(Arc::clone(&stop_tail));
+
+    // where the reader thread waits, sampled while the load runs
+    let stop_sampling = Arc::new(AtomicBool::new(false));
+    let wchan = Arc::new(Mutex::new(BTreeMap::<String, u64>::new()));
+    let sampler = {
+        let (stop, wchan) = (Arc::clone(&stop_sampling), Arc::clone(&wchan));
+        thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                for (tid, comm) in threads(pid) {
+                    if comm == "kunai-reader" {
+                        let w = fs::read_to_string(format!("/proc/{pid}/task/{tid}/wchan"))
+                            .unwrap_or_default();
+                        let w = if w.is_empty() || w == "0" {
+                            "running".into()
+                        } else {
+                            w
+                        };
+                        if let Ok(mut m) = wchan.lock() {
+                            *m.entry(w).or_default() += 1;
+                        }
+                    }
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        })
+    };
+
+    let cpu_before = thread_cpu_ns(pid);
+    let load_start = Instant::now();
+    let mut load = Command::new(exe);
+    load.arg("load")
+        .args([&r.scenario, &r.rate.to_string(), &plan.seconds.to_string()])
+        .args([&plan.workers.to_string(), &plan.churn_spawns.to_string()])
+        .arg(cpu_list(&plan.load_cpus))
+        .stdout(Stdio::piped());
+    let mut load = load.spawn().context("starting load")?;
+
+    let mut change_ns = None;
+    if r.scenario == "account" {
+        thread::sleep(Duration::from_secs(plan.seconds) / 2);
+        set_host_user("bob")?;
+        change_ns = Some(now_ns());
+    }
+    let mut load_out = String::new();
+    if let Some(mut o) = load.stdout.take() {
+        o.read_to_string(&mut load_out)?;
+    }
+    let status = load.wait()?;
+    r.load_ms = load_start.elapsed().as_millis() as u64;
+    let cpu_after = thread_cpu_ns(pid);
+    stop_sampling.store(true, Ordering::Relaxed);
+    let _ = sampler.join();
+    if !status.success() {
+        bail!("load failed: {load_out}");
+    }
+
+    // drained once the output stops growing for a second
+    let drain_start = Instant::now();
+    let mut last = (fs::metadata(OUT_FILE)?.len(), Instant::now());
+    while last.1.elapsed() < Duration::from_secs(1)
+        && drain_start.elapsed() < Duration::from_secs(120)
+    {
+        thread::sleep(Duration::from_millis(20));
+        let len = fs::metadata(OUT_FILE)?.len();
+        if len != last.0 {
+            last = (len, Instant::now());
+        }
+    }
+    r.drain_ms = last.1.saturating_duration_since(drain_start).as_millis() as u64;
+
+    stop_tail.store(true, Ordering::Relaxed);
+    let tail = tailer.join().map_err(|_| anyhow!("tailer panicked"))??;
+
+    let timeline = parse_load_output(&load_out, &mut r.spawned)?;
+    r.cpu_ns = cpu_after
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.clone(),
+                v.saturating_sub(*cpu_before.get(k).unwrap_or(&0)),
+            )
+        })
+        .collect();
+    r.reader_wchan = wchan.lock().map(|m| m.clone()).unwrap_or_default();
+    r.events = tail.events;
+    r.events_total = tail.total;
+    r.lost = tail.lost;
+    r.read_at_loss = tail.read_at_loss;
+    let mut d = tail.delays_ms;
+    d.sort_by(f64::total_cmp);
+    r.delay_ms_p50 = percentile(&d, 0.5);
+    r.delay_ms_p99 = percentile(&d, 0.99);
+    r.delay_ms_max = d.last().copied().unwrap_or(0.0);
+    check_names(r, &tail.load_events, &timeline, change_ns);
+    Ok(())
+}
+
+/// Expected names: one per namespace the load ran in, over a time window.
+struct NsWindow {
+    mnt: u64,
+    user: String,
+    start_ns: u128,
+    end_ns: u128,
+}
+
+fn parse_load_output(out: &str, spawned: &mut u64) -> anyhow::Result<Vec<NsWindow>> {
+    let mut windows = vec![];
+    for line in out.lines() {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        match f.as_slice() {
+            ["spawned", n] => *spawned = n.parse()?,
+            ["ns", mnt, user, start, end] => windows.push(NsWindow {
+                mnt: mnt.parse()?,
+                user: user.to_string(),
+                start_ns: start.parse()?,
+                end_ns: end.parse()?,
+            }),
+            _ => {}
+        }
+    }
+    Ok(windows)
+}
+
+fn check_names(r: &mut RunResult, events: &[LoadEvent], ns: &[NsWindow], change_ns: Option<u128>) {
+    for e in events {
+        let expected = match (r.scenario.as_str(), change_ns) {
+            // events before the change may be resolved after it, on any build
+            ("account", Some(c)) if e.utc_ns < c => continue,
+            ("account", Some(c)) if e.utc_ns < c + NAME_CHANGE_GRACE.as_nanos() => continue,
+            ("account", Some(_)) => "bob",
+            _ => match ns
+                .iter()
+                .find(|w| w.mnt == e.mnt && e.utc_ns >= w.start_ns && e.utc_ns <= w.end_ns)
+            {
+                Some(w) => w.user.as_str(),
+                None => continue,
+            },
+        };
+        r.names_checked += 1;
+        if e.user != expected {
+            r.names_wrong += 1;
+            if r.wrong_examples.len() < 5 {
+                r.wrong_examples
+                    .push(format!("mnt={} got={} want={expected}", e.mnt, e.user));
+            }
+        }
+    }
+}
+
+fn cpu_list(cpus: &[usize]) -> String {
+    cpus.iter()
+        .map(|c| c.to_string())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+// ------------------------------------------------------------------ load --
+
+/// `load SCENARIO RATE SECONDS WORKERS CHURN_SPAWNS CPUS`
+///
+/// Spawns `bench-e2e true` as [LOAD_UID] at RATE spawns per second in total
+/// (0: as fast as possible) for SECONDS. Prints `spawned N` and, for each
+/// mount namespace used, `ns MNT USER START_NS END_NS`.
+fn load_main(args: &[String]) -> anyhow::Result<()> {
+    if args.first().map(String::as_str) == Some("churn-gen") {
+        return churn_gen(&args[1..]);
+    }
+    let [scenario, rate, seconds, workers, churn_spawns, cpus] = args else {
+        bail!("usage: load SCENARIO RATE SECONDS WORKERS CHURN_SPAWNS CPUS");
+    };
+    let rate: u64 = rate.parse()?;
+    let seconds: u64 = seconds.parse()?;
+    let workers: u64 = workers.parse()?;
+    let churn_spawns: u64 = churn_spawns.parse()?;
+    let cpus: Vec<usize> = cpus.split(',').map(str::parse).collect::<Result<_, _>>()?;
+    pin(&cpus)?;
+    let exe = std::env::current_exe()?;
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    let interval = (rate > 0).then(|| Duration::from_secs_f64(workers as f64 / rate as f64));
+
+    match scenario.as_str() {
+        "host" | "account" => {
+            let start = now_ns();
+            let n = spawn_workers(&exe, workers, interval, deadline, u64::MAX)?;
+            println!("ns {} alice {start} {}", mnt_ns_inum()?, now_ns());
+            println!("spawned {n}");
+        }
+        "container" => {
+            private_mount_ns()?;
+            ns_fixtures("container", "carol")?;
+            let start = now_ns();
+            let n = spawn_workers(&exe, workers, interval, deadline, u64::MAX)?;
+            println!("ns {} carol {start} {}", mnt_ns_inum()?, now_ns());
+            println!("spawned {n}");
+        }
+        "churn" => {
+            // short-lived namespaces with alternating account files; a
+            // namespace inode number may be reused by a later one
+            let mut total = 0;
+            let mut generation = 0u64;
+            while Instant::now() < deadline {
+                let user = if generation.is_multiple_of(2) { "dave" } else { "erin" };
+                let mut child = Command::new(&exe)
+                    .args(["load", "churn-gen", user])
+                    .args([&interval.map_or(0, |i| i.as_nanos()).to_string()])
+                    .args([&workers.to_string(), &churn_spawns.to_string()])
+                    .args([&deadline_ns(deadline).to_string()])
+                    .stdout(Stdio::piped())
+                    .spawn()?;
+                let mut out = String::new();
+                if let Some(mut o) = child.stdout.take() {
+                    o.read_to_string(&mut out)?;
+                }
+                child.wait()?;
+                for line in out.lines() {
+                    if let Some(n) = line.strip_prefix("spawned ") {
+                        total += n.parse::<u64>()?;
+                    } else {
+                        println!("{line}");
+                    }
+                }
+                generation += 1;
+            }
+            println!("spawned {total}");
+        }
+        _ => bail!("unknown scenario {scenario}"),
+    }
+    Ok(())
+}
+
+fn deadline_ns(deadline: Instant) -> u128 {
+    now_ns()
+        + deadline
+            .saturating_duration_since(Instant::now())
+            .as_nanos()
+}
+
+/// Spawns `workers` threads that spawn `bench-e2e true` as [LOAD_UID] until
+/// `deadline` or `limit` spawns per worker.
+fn spawn_workers(
+    exe: &Path,
+    workers: u64,
+    interval: Option<Duration>,
+    deadline: Instant,
+    limit: u64,
+) -> anyhow::Result<u64> {
+    let handles: Vec<_> = (0..workers)
+        .map(|_| {
+            let exe = exe.to_path_buf();
+            thread::spawn(move || -> anyhow::Result<u64> {
+                let mut n = 0;
+                let mut next = Instant::now();
+                while Instant::now() < deadline && n < limit {
+                    if let Some(i) = interval {
+                        let now = Instant::now();
+                        // a worker that fell behind resumes from now
+                        if next + i < now {
+                            next = now;
+                        }
+                        thread::sleep(next.saturating_duration_since(now));
+                        next += i;
+                    }
+                    Command::new(&exe)
+                        .arg("true")
+                        .uid(LOAD_UID)
+                        .gid(LOAD_UID)
+                        .status()?;
+                    n += 1;
+                }
+                Ok(n)
+            })
+        })
+        .collect();
+    let mut total = 0;
+    for h in handles {
+        total += h.join().map_err(|_| anyhow!("worker panicked"))??;
+    }
+    Ok(total)
+}
+
+/// `load churn-gen USER INTERVAL_NS WORKERS SPAWNS DEADLINE_NS`: one
+/// namespace generation of the churn scenario.
+fn churn_gen(args: &[String]) -> anyhow::Result<()> {
+    let [user, interval, workers, spawns, deadline] = args else {
+        bail!("usage: load churn-gen USER INTERVAL_NS WORKERS SPAWNS DEADLINE_NS");
+    };
+    private_mount_ns()?;
+    ns_fixtures(&format!("churn-{}", std::process::id()), user)?;
+    let interval: u64 = interval.parse()?;
+    let interval = (interval > 0).then(|| Duration::from_nanos(interval));
+    let workers: u64 = workers.parse()?;
+    let per_worker = spawns.parse::<u64>()?.div_ceil(workers);
+    let left = deadline
+        .parse::<u128>()?
+        .saturating_sub(now_ns())
+        .min(u64::MAX as u128) as u64;
+    let deadline = Instant::now() + Duration::from_nanos(left);
+    let exe = std::env::current_exe()?;
+    let start = now_ns();
+    let n = spawn_workers(&exe, workers, interval, deadline, per_worker)?;
+    println!("ns {} {user} {start} {}", mnt_ns_inum()?, now_ns());
+    println!("spawned {n}");
+    Ok(())
+}

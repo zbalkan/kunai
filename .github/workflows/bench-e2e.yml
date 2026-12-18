@@ -1,0 +1,198 @@
+# End-to-end benchmark of the fixes on the CI kernel matrix and on the
+# runners' own kernels. Fork-only, never merged upstream.
+#
+# Runs only for a push whose head commit message contains [kernel-bench],
+# pushed once the run has been approved. Five kunai builds run in every VM
+# and on every host: main, each fix alone, and all fixes combined. See
+# scripts/bench/e2e/report.py for what is compared and gated.
+name: Bench E2E
+
+on:
+  push:
+    branches: ["bench/**"]
+
+concurrency:
+  group: bench-e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  BASE_REF: main
+  ISSUE_2_REF: fix/issue-2-decode-slice-copy
+  ISSUE_3_4_REF: fix/issue-4-account-table-cache
+  ISSUE_5_REF: fix/issue-5-flush-when-idle
+  COMBINED_REF: tmp/combined-v2
+
+jobs:
+  build:
+    if: github.repository != 'kunai-project/kunai' && contains(github.event.head_commit.message, '[kernel-bench]')
+    name: Build ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-26.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install system tools
+        run: |
+          sudo apt update
+          sudo apt install -y libbpf-dev clang lld musl-tools
+
+      - name: Install cargo-binstall
+        uses: cargo-bins/cargo-binstall@main
+
+      - name: Install Rust tools
+        run: |
+          cargo binstall -y bpf-linker
+          rustup toolchain install nightly
+          rustup component add rust-src --toolchain nightly
+          rustup target add ${{ matrix.arch }}-unknown-linux-musl
+
+      - name: Build the five kunai builds and the harness
+        run: |
+          set -euxo pipefail
+          target=${{ matrix.arch }}-unknown-linux-musl
+          mkdir -p dist
+          bench_sha=$(git rev-parse HEAD)
+          cargo build --release --target "$target" -p kunai --bin bench-e2e
+          cp "target/$target/release/bench-e2e" dist/
+          # exact SHAs, so that the report says what was measured
+          : > dist/shas.txt
+          for spec in "main=$BASE_REF" "issue-2=$ISSUE_2_REF" "issue-3-4=$ISSUE_3_4_REF" \
+                      "issue-5=$ISSUE_5_REF" "combined=$COMBINED_REF"; do
+            label=${spec%%=*}
+            sha=$(git rev-parse "origin/${spec#*=}")
+            echo "$label ${spec#*=} $sha" | tee -a dist/shas.txt
+            git checkout -q --detach "$sha"
+            cargo build --release --target "$target" -p kunai --bin kunai
+            cp "target/$target/release/kunai" "dist/kunai-$label"
+          done
+          git checkout -q --detach "$bench_sha"
+          echo "bench $GITHUB_REF_NAME $bench_sha" | tee -a dist/shas.txt
+          sha256sum dist/* | tee dist/sha256.txt
+
+      - name: Upload builds
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.arch }}
+          path: dist
+
+  kernel:
+    needs: build
+    name: Kernel ${{ matrix.kernel }} ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        kernel: ["5.4", "5.10", "5.15", "6.1", "6.6", "6.12", "6.18"]
+        arch: [x86_64, aarch64]
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+            packages: qemu-system-x86 cpio
+          - arch: aarch64
+            runner: ubuntu-26.04-arm
+            packages: qemu-system-arm qemu-efi-aarch64 zstd cpio
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install system tools
+        run: |
+          sudo apt update
+          sudo apt install -y ${{ matrix.packages }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-${{ matrix.arch }}
+          path: dist
+
+      - name: Run the plan in a VM
+        run: |
+          # emulated guests run a lighter plan, see plan-kernel-tcg.json
+          plan=scripts/bench/e2e/plan-kernel-tcg.json
+          if [ -e /dev/kvm ]; then plan=scripts/bench/e2e/plan-kernel.json; fi
+          echo "plan: $plan"
+          sudo scripts/bench/e2e/run_kernel.sh ${{ matrix.arch }} ${{ matrix.kernel }} dist "$plan" results
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-${{ matrix.arch }}-${{ matrix.kernel }}
+          path: results
+
+  host:
+    needs: build
+    name: Host ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-26.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-${{ matrix.arch }}
+          path: dist
+
+      - name: Run the plan on the runner's kernel
+        run: |
+          chmod +x dist/*
+          sudo scripts/bench/e2e/run_host.sh dist scripts/bench/e2e/plan-host.json results
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-${{ matrix.arch }}-host
+          path: results
+
+  report:
+    needs: [build, kernel, host]
+    if: always() && needs.build.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: e2e-*
+          path: results
+          merge-multiple: true
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-x86_64
+          path: dist
+
+      - name: Report
+        # in the log as well, as the step summary is not available through the API
+        shell: bash
+        run: |
+          {
+            echo '### Builds'
+            echo '```'
+            cat dist/shas.txt
+            echo '```'
+            python3 scripts/bench/e2e/report.py results
+          } | tee -a "$GITHUB_STEP_SUMMARY"
