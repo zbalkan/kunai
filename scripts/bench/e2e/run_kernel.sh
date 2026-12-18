@@ -31,10 +31,9 @@ if [[ "$(id -u)" -ne 0 ]]; then
     exit 1
 fi
 
-cd "$(dirname "$0")"
-
 readonly MAINLINE=https://kernel.ubuntu.com/mainline
-readonly CACHE_ROOT=../../../cache/vmlinuz
+# relative to the repository root, as scripts/ci/test_kernel.sh caches it
+readonly CACHE_ROOT=cache/vmlinuz
 readonly GUEST_MEM=4G
 readonly GUEST_CPUS=4
 readonly BOOT_TIMEOUT=6h
@@ -103,6 +102,8 @@ main() {
     plan=$(realpath "$4")
     mkdir -p "$5"
     out=$(realpath "$5")
+    # arguments are resolved first, as they may be relative to the caller
+    cd "$(dirname "$0")/../../.."
     tmp=$(mktemp -d)
     trap 'rm -rf "${tmp}"' EXIT
 
