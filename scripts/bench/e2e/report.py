@@ -9,10 +9,15 @@ build (main by default) on the same kernel, scenario and rate, so kernels and
 machines are never compared with each other.
 
 Gates, per build and kernel, all against the base build:
-  runs      every run completed (base build too)
-  names     no event of the load carried a wrong user name (base build too)
-  capture   the best repetition's share of spawns seen as execve events at
-            least the base build's worst repetition's, less 2 points
+  runs      every run completed, and every build has every scenario, rate
+            and repetition that any build ran on that kernel (base build too)
+  names     every run checked user names, and no event of the load carried
+            a wrong one (base build too)
+  loss      no repetition lost events where no repetition of the base build
+            did
+  capture   the best repetition's share of the load's spawns seen as its own
+            execve events at least the base build's worst repetition's, less
+            2 points
   events    execve, clone and exit_group per spawn within 10% of the base,
             while the base build keeps up (captures 99% of spawns)
   delay     worst output delay at most 200 ms above the base build's, while
@@ -28,6 +33,8 @@ from pathlib import Path
 
 EVENTS_TOLERANCE = 0.10
 CAPTURE_MARGIN = 0.02
+# events a repetition may lose where the base build lost none
+LOSS_TOLERANCE = 0
 LOAD_TYPES = ("execve", "clone", "exit_group")
 FREQUENT_TYPE = 100
 DELAY_MARGIN_MS = 200.0
@@ -48,7 +55,9 @@ def load(results):
 
 
 def capture(r):
-    return r["events"].get("execve", 0) / max(r["spawned"], 1)
+    # records older than load_execve count every execve, background ones too
+    execs = r["load_execve"] if "load_execve" in r else r["events"].get("execve", 0)
+    return execs / max(r["spawned"], 1)
 
 
 def per_event(r, thread):
@@ -70,6 +79,8 @@ def summarize(runs):
         "spawned": median(r["spawned"] for r in ok),
         "events": median(r["events_total"] for r in ok),
         "lost": max(r["lost"] for r in ok),
+        "lost_reps": [r["lost"] for r in sorted(ok, key=lambda r: r["rep"])],
+        "unchecked": sum(1 for r in ok if not r["names_checked"]),
         "capture": median(capture(r) for r in ok),
         "capture_range": (min(capture(r) for r in ok), max(capture(r) for r in ok)),
         "drain_ms": median(r["drain_ms"] for r in ok),
@@ -96,9 +107,32 @@ def own_gates(build, runs):
         failed.append("runs: " + "; ".join(sorted({r["error"] for r in runs if r["error"]}))[:200])
     if build is None:
         return failed + ["runs: no completed run"]
+    if build["unchecked"]:
+        failed.append(f"names: none checked in {build['unchecked']} of the runs")
     if build["names_wrong"]:
         failed.append(f"names: {build['names_wrong']} of {build['names_checked']} wrong")
     return failed
+
+
+def missing_runs(runs):
+    """Runs missing from the grid each kernel ran, by kernel and build.
+
+    The grid is every build, scenario and rate seen on a kernel, times as many
+    repetitions as any of them had, as a run that never ends prints nothing.
+    """
+    seen = defaultdict(set)
+    for r in runs:
+        seen[r["where"]].add((r["build"], r["scenario"], r["rate"], r["rep"]))
+    missing = {}
+    for where, done in sorted(seen.items()):
+        builds, scenarios, rates, reps = (sorted({k[i] for k in done}) for i in range(4))
+        for b in builds:
+            for scenario in scenarios:
+                for rate in rates:
+                    gone = [i for i in range(reps[-1] + 1) if (b, scenario, rate, i) not in done]
+                    if gone:
+                        missing[(where, b, scenario, rate)] = f"runs: repetitions {gone} missing"
+    return missing
 
 
 def gates(build, base, runs, emulated):
@@ -107,6 +141,10 @@ def gates(build, base, runs, emulated):
         return failed
     # repetitions of one build spread by several points once it saturates,
     # so only a build whose best run is below the base's worst one fails
+    # one bad repetition is enough while the base build loses nothing, as
+    # loss there is not saturation
+    if base["lost"] == 0 and build["lost"] > LOSS_TOLERANCE:
+        failed.append(f"loss: lost {build['lost_reps']} per repetition, base none")
     best, worst = build["capture_range"][1], base["capture_range"][0]
     if best < worst - CAPTURE_MARGIN:
         failed.append(f"capture: best {best:.2f}, base worst {worst:.2f}")
@@ -147,6 +185,7 @@ def main():
 
     verdict = defaultdict(list)
     interactions = []
+    missing = missing_runs(runs)
     for (where, scenario, rate), builds in sorted(groups.items()):
         base = summarize(builds.get(base_label, []))
         label = "max" if rate == 0 else f"{rate}/s"
@@ -162,6 +201,8 @@ def main():
                 failed = own_gates(s, builds[b])
             else:
                 failed = gates(s, base, builds[b], emulated)
+            if (where, b, scenario, rate) in missing:
+                failed.append(missing.pop((where, b, scenario, rate)))
             verdict[(where, b)] += [f"{scenario} {label}: {f}" for f in failed]
             if s is None:
                 print(f"| {b} |" + " — |" * 11 + f" {'; '.join(failed)} |")
@@ -191,6 +232,11 @@ def main():
         for where, scenario, label, p, c in interactions:
             print(f"| {where} | {scenario} | {label} | {p:.2f} | {c:.2f} | {c / p:.2f} |")
         print()
+
+    # builds with no run at all in a scenario and rate others ran
+    for (where, b, scenario, rate), failure in missing.items():
+        label = "max" if rate == 0 else f"{rate}/s"
+        verdict[(where, b)].append(f"{scenario} {label}: {failure}")
 
     print("## Gates\n")
     print("| where | build | result |")
