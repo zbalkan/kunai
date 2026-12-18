@@ -33,7 +33,8 @@ jobs:
       contains(github.event.head_commit.message, '[task:T1]') ||
       contains(github.event.head_commit.message, '[task:T2]') ||
       contains(github.event.head_commit.message, '[task:T3]') ||
-      contains(github.event.head_commit.message, '[task:T4]'))
+      contains(github.event.head_commit.message, '[task:T4]') ||
+      contains(github.event.head_commit.message, '[task:T5]'))
     name: Build ${{ matrix.label }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -251,3 +252,46 @@ jobs:
             sudo scripts/bench/tasks/replay_rules.sh dist/kunai-combined rules trace/trace.json.gz replay
           } | tee -a "$GITHUB_STEP_SUMMARY"
 
+  t5:
+    needs: build
+    if: contains(github.event.head_commit.message, '[task:T5]')
+    name: "T5: rule configurations"
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install system tools
+        run: |
+          sudo apt update
+          sudo apt install -y python3-yaml
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+
+      - name: Fetch the rule sets
+        run: scripts/bench/tasks/fetch_rules.sh rules | tee rules-commits.txt
+
+      - name: Write the configurations
+        run: |
+          chmod +x dist/*
+          sudo scripts/bench/tasks/make_configs.py dist/kunai-combined rules \
+            scripts/bench/tasks/plan-configs.json plan.json configs
+
+      - name: Run each configuration
+        run: sudo scripts/bench/e2e/run_host.sh dist plan.json results
+
+      - name: Summarize
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo '```'
+            cat dist/sha-*.txt rules-commits.txt
+            echo '```'
+            python3 scripts/bench/tasks/summarize_configs.py results
+          } | tee -a "$GITHUB_STEP_SUMMARY"

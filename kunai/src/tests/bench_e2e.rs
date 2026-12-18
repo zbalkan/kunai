@@ -53,11 +53,21 @@ const FRESH_DIR: &str = "/tmp/bench-fixtures/fresh";
 const FRESH_TEMPLATE: &str = "/tmp/bench-fixtures/fresh-template";
 /// size of [FRESH_TEMPLATE], so that hashing it costs as much as a large binary
 const FRESH_SIZE: u64 = 20 << 20;
+/// argument of the spawns that check whether kunai is ready, which a canary
+/// filter rule of every rule configuration prints
+const READY_MARK: &str = "bench-e2e-ready";
 
 #[derive(Debug, Clone, Deserialize)]
 struct Build {
     label: String,
     path: PathBuf,
+}
+
+/// A kunai configuration to run every build with; none for kunai's defaults.
+#[derive(Debug, Clone, Deserialize)]
+struct RunConfig {
+    label: String,
+    path: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -81,10 +91,20 @@ struct Plan {
     /// what each spawn of the load does, see [Workload::parse]
     #[serde(default = "default_workloads")]
     workloads: Vec<String>,
+    /// kunai configurations, for example with different rule sets
+    #[serde(default = "default_configs")]
+    configs: Vec<RunConfig>,
 }
 
 fn default_workloads() -> Vec<String> {
     vec!["spawn".into()]
+}
+
+fn default_configs() -> Vec<RunConfig> {
+    vec![RunConfig {
+        label: "default".into(),
+        path: None,
+    }]
 }
 
 /// What one spawn of the load does.
@@ -140,6 +160,7 @@ struct RunResult {
     build: String,
     scenario: String,
     workload: String,
+    config: String,
     rate: u64,
     rep: usize,
     position: usize,
@@ -151,6 +172,8 @@ struct RunResult {
     load_ms: u64,
     events: BTreeMap<String, u64>,
     events_total: u64,
+    /// printed detections per rule
+    detections: BTreeMap<String, u64>,
     /// highest cumulative counts of loss events
     lost: u64,
     read_at_loss: u64,
@@ -387,12 +410,17 @@ fn run_plan(plan: &Plan) -> anyhow::Result<()> {
     fs::set_permissions(&exe, fs::Permissions::from_mode(0o755))?;
     workload_fixtures(&exe)?;
     host_fixtures("alice")?;
+    let combos: Vec<(&RunConfig, &String, u64)> = plan
+        .configs
+        .iter()
+        .flat_map(|c| {
+            plan.workloads
+                .iter()
+                .flat_map(move |w| plan.rates.iter().map(move |&r| (c, w, r)))
+        })
+        .collect();
     for scenario in &plan.scenarios {
-        for (workload, &rate) in plan
-            .workloads
-            .iter()
-            .flat_map(|w| plan.rates.iter().map(move |r| (w, r)))
-        {
+        for &(config, workload, rate) in &combos {
             for rep in 0..plan.reps {
                 // odd repetitions run in reverse, so that every build has the
                 // same mean position and linear drift favours none
@@ -408,12 +436,13 @@ fn run_plan(plan: &Plan) -> anyhow::Result<()> {
                         build: build.label.clone(),
                         scenario: scenario.clone(),
                         workload: workload.clone(),
+                        config: config.label.clone(),
                         rate,
                         rep,
                         position,
                         ..Default::default()
                     };
-                    if let Err(e) = run_one(plan, &exe, build, &mut r) {
+                    if let Err(e) = run_one(plan, &exe, build, config, &mut r) {
                         r.error = Some(format!("{e:#}"));
                     }
                     println!("BENCH {}", serde_json::to_string(&r)?);
@@ -438,6 +467,7 @@ struct LoadEvent {
 #[derive(Default)]
 struct Tail {
     events: BTreeMap<String, u64>,
+    detections: BTreeMap<String, u64>,
     total: u64,
     lost: u64,
     read_at_loss: u64,
@@ -483,6 +513,11 @@ impl Tail {
                     .unwrap_or("")
                     .to_string(),
             });
+        }
+        if let Some(rules) = v["detection"]["rules"].as_array() {
+            for rule in rules.iter().filter_map(Value::as_str) {
+                *self.detections.entry(rule.to_string()).or_default() += 1;
+            }
         }
         *self.events.entry(name).or_default() += 1;
     }
@@ -571,7 +606,7 @@ fn wait_ready(exe: &Path, timeout: Duration) -> anyhow::Result<Duration> {
     let start = Instant::now();
     while start.elapsed() < timeout {
         // a spawn makes events once the probes are attached
-        Command::new(exe).arg("true").status().ok();
+        Command::new(exe).args(["true", READY_MARK]).status().ok();
         if fs::metadata(OUT_FILE).map(|m| m.len()).unwrap_or(0) > 0 {
             // let start-up events go through before measuring
             thread::sleep(Duration::from_secs(1));
@@ -604,13 +639,22 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
     sorted[i]
 }
 
-fn run_one(plan: &Plan, exe: &Path, build: &Build, r: &mut RunResult) -> anyhow::Result<()> {
+fn run_one(
+    plan: &Plan,
+    exe: &Path,
+    build: &Build,
+    config: &RunConfig,
+    r: &mut RunResult,
+) -> anyhow::Result<()> {
     let _ = fs::remove_file(OUT_FILE);
     let out = fs::File::create(OUT_FILE)?;
     let err = fs::File::create(ERR_FILE)?;
     let kunai_cpus = plan.kunai_cpus.clone();
     let mut kunai = Command::new(&build.path);
     kunai.arg("run").stdout(out).stderr(err);
+    if let Some(path) = &config.path {
+        kunai.arg("-c").arg(path);
+    }
     // SAFETY: only async-signal-safe work between fork and exec
     unsafe { kunai.pre_exec(move || pin(&kunai_cpus)) };
     let mut kunai = kunai.spawn().context("starting kunai")?;
@@ -721,6 +765,7 @@ fn measure(plan: &Plan, exe: &Path, pid: u32, r: &mut RunResult) -> anyhow::Resu
         .collect();
     r.reader_wchan = wchan.lock().map(|m| m.clone()).unwrap_or_default();
     r.events = tail.events;
+    r.detections = tail.detections;
     r.events_total = tail.total;
     r.lost = tail.lost;
     r.read_at_loss = tail.read_at_loss;
@@ -1137,6 +1182,25 @@ mod tests {
         )
         .expect("plan literal is valid");
         assert_eq!(plan.workloads, ["spawn"]);
+        assert_eq!(plan.configs.len(), 1);
+        assert!(plan.configs[0].path.is_none());
+    }
+
+    #[test]
+    fn detections_counted_per_rule() {
+        let mut t = Tail::default();
+        t.line(
+            r#"{"info":{"event":{"name":"execve"}},"detection":{"rules":["a","b"]}}"#,
+            0,
+        );
+        t.line(
+            r#"{"info":{"event":{"name":"execve"}},"detection":{"rules":["a"]}}"#,
+            0,
+        );
+        t.line(r#"{"info":{"event":{"name":"clone"}}}"#, 0);
+        assert_eq!(t.detections.get("a"), Some(&2));
+        assert_eq!(t.detections.get("b"), Some(&1));
+        assert_eq!(t.total, 3);
     }
 
     #[test]
