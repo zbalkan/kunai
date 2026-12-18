@@ -156,6 +156,11 @@ jobs:
             sudo scripts/bench/tasks/record_trace.sh dist/kunai-combined trace
           } | tee -a "$GITHUB_STEP_SUMMARY"
 
+      # kunai writes its output readable by root only
+      - name: Hand the trace to the runner user
+        if: always()
+        run: sudo chown -R "$(id -u):$(id -g)" trace
+
       - name: Upload the trace
         if: always()
         uses: actions/upload-artifact@v4

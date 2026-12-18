@@ -35,6 +35,7 @@ readonly MAX_ERRORS=20
 KUNAI=""
 OUT=""
 DETECTIONS=()
+FAILING=()
 
 # Runs `kunai test` on the given rule paths, logging to OUT/LOG. Prints the
 # number of rules loaded, or "failed".
@@ -75,6 +76,7 @@ isolate_r1() {
     fi
     for f in "${DETECTIONS[@]}"; do
         if [[ "$(check r1-one.log "${deps[@]}" "${f}")" == failed ]]; then
+            FAILING+=("${f}")
             echo "- \`$(basename "${f}")\`: $(first_error r1-one.log)"
             n=$((n + 1))
             if [[ ${n} -ge ${MAX_ERRORS} ]]; then
@@ -123,7 +125,23 @@ main() {
 
     if [[ ${n1} == failed ]]; then
         isolate_r1 "${deps[@]}"
+        without_failing "${r1[@]}"
     fi
+}
+
+# Loads R1 again without the files that failed on their own, which is the
+# set later tasks can use.
+without_failing() {
+    local -a kept=()
+    local f bad
+    for f in "$@"; do
+        for bad in "${FAILING[@]}"; do
+            [[ "${f}" == "${bad}" ]] && continue 2
+        done
+        kept+=("${f}")
+    done
+    echo
+    echo "R1 without those files: ${#kept[@]} files, $(check r1-kept.log "${kept[@]}") rules loaded."
 }
 
 main "$@"
