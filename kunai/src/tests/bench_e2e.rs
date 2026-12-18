@@ -87,6 +87,8 @@ struct RunResult {
     load_ms: u64,
     events: BTreeMap<String, u64>,
     events_total: u64,
+    /// execve events of the load's own processes, those running as [LOAD_UID]
+    load_execve: u64,
     /// highest cumulative counts of loss events
     lost: u64,
     read_at_loss: u64,
@@ -645,6 +647,7 @@ fn measure(plan: &Plan, exe: &Path, pid: u32, r: &mut RunResult) -> anyhow::Resu
     r.reader_wchan = wchan.lock().map(|m| m.clone()).unwrap_or_default();
     r.events = tail.events;
     r.events_total = tail.total;
+    r.load_execve = tail.load_events.len() as u64;
     r.lost = tail.lost;
     r.read_at_loss = tail.read_at_loss;
     let mut d = tail.delays_ms;
