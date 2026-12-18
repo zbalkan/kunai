@@ -1,0 +1,183 @@
+# Follow-up to the Issue 5 loss of bench-e2e run 50300125405: at 1,000
+# spawns/s, Issue 5 lost events in its first repetition on four hosts, each
+# time fourth in the order and right after the Issues 3-4 build, while main
+# lost none. All five builds run in a shuffled order (see shuffle_seed in
+# plan-order-host.json), six repetitions, on both hosts, so that loss tied to
+# a build can be told from loss tied to a position or to the build before.
+# Fork-only, never merged upstream, and within 40 minutes.
+#
+# Runs only for a push whose head commit message ends with the line
+# [kernel-bench-order], pushed once the run has been approved.
+name: Bench E2E order
+
+on:
+  push:
+    branches: ["bench/**"]
+
+concurrency:
+  group: bench-e2e-order-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  BASE_REF: main
+  ISSUE_2_REF: fix/issue-2-decode-slice-copy
+  ISSUE_3_4_REF: fix/issue-4-account-table-cache
+  ISSUE_5_REF: fix/issue-5-flush-when-idle
+  COMBINED_REF: tmp/combined-v2
+
+jobs:
+  build:
+    if: github.repository != 'kunai-project/kunai' && endsWith(github.event.head_commit.message, '[kernel-bench-order]')
+    name: Build ${{ matrix.label }} ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: true
+      matrix:
+        arch: [x86_64, aarch64]
+        label: [harness, main, issue-2, issue-3-4, issue-5, combined]
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-26.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Select the commit
+        id: ref
+        run: |
+          set -euo pipefail
+          case "${{ matrix.label }}" in
+            harness) ref=HEAD ;;
+            main) ref="origin/$BASE_REF" ;;
+            issue-2) ref="origin/$ISSUE_2_REF" ;;
+            issue-3-4) ref="origin/$ISSUE_3_4_REF" ;;
+            issue-5) ref="origin/$ISSUE_5_REF" ;;
+            combined) ref="origin/$COMBINED_REF" ;;
+          esac
+          sha=$(git rev-parse "$ref")
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          git checkout -q --detach "$sha"
+          mkdir -p dist
+          echo "${{ matrix.label }} $ref $sha" | tee "dist/sha-${{ matrix.label }}.txt"
+
+      - name: Install system tools
+        run: |
+          sudo apt update
+          sudo apt install -y libbpf-dev clang lld musl-tools
+
+      - name: Install cargo-binstall
+        uses: cargo-bins/cargo-binstall@main
+
+      - name: Install Rust tools
+        run: |
+          cargo binstall -y bpf-linker
+          rustup toolchain install nightly
+          rustup component add rust-src --toolchain nightly
+          rustup target add ${{ matrix.arch }}-unknown-linux-musl
+
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: e2e-${{ matrix.label }}-${{ matrix.arch }}
+
+      - name: Build
+        run: |
+          set -euxo pipefail
+          target=${{ matrix.arch }}-unknown-linux-musl
+          if [ "${{ matrix.label }}" = harness ]; then
+            cargo build --release --target "$target" -p kunai --bin bench-e2e
+            cp "target/$target/release/bench-e2e" dist/
+          else
+            cargo build --release --target "$target" -p kunai --bin kunai
+            cp "target/$target/release/kunai" "dist/kunai-${{ matrix.label }}"
+          fi
+
+      - name: Upload build
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.arch }}-${{ matrix.label }}
+          path: dist
+
+  host:
+    needs: build
+    name: Host ${{ matrix.scenario }} ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+        # one machine per scenario keeps the host plan within the budget;
+        # every machine runs all builds, so builds are never compared across machines
+        scenario: [host, container, account]
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-26.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-${{ matrix.arch }}-*
+          path: dist
+          merge-multiple: true
+
+      - name: Run the plan on the runner's kernel
+        run: |
+          chmod +x dist/*
+          sudo scripts/bench/e2e/run_host.sh dist scripts/bench/e2e/plan-order-host.json results ${{ matrix.scenario }}
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-${{ matrix.arch }}-host-${{ matrix.scenario }}
+          path: results
+
+  report:
+    needs: [build, host]
+    if: always() && needs.build.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: e2e-*
+          path: results
+          merge-multiple: true
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-x86_64-*
+          path: dist/x86_64
+          merge-multiple: true
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-aarch64-*
+          path: dist/aarch64
+          merge-multiple: true
+
+      - name: Report
+        # in the log as well, as the step summary is not available through the API
+        shell: bash
+        run: |
+          {
+            echo '### Builds'
+            echo '```'
+            grep -H . dist/*/sha-*.txt
+            echo '```'
+            python3 scripts/bench/e2e/report.py results
+          } | tee -a "$GITHUB_STEP_SUMMARY"
