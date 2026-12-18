@@ -185,6 +185,7 @@ def main():
 
     verdict = defaultdict(list)
     interactions = []
+    unexpected_loss = []
     missing = missing_runs(runs)
     for (where, scenario, rate), builds in sorted(groups.items()):
         base = summarize(builds.get(base_label, []))
@@ -194,6 +195,9 @@ def main():
               "| consumer vs base | drain ms | delay p99 ms | delay max ms | names wrong | gates |")
         print("|---|---|---|---|---|---|---|---|---|---|---|---|---|")
         effects = {}
+        if base and base["lost"] == 0:
+            unexpected_loss += [(where, scenario, label, r) for b, rs in builds.items()
+                                for r in rs if r["lost"] > LOSS_TOLERANCE]
         for b in sorted(builds, key=lambda b: (b != base_label, b)):
             s = summarize(builds[b])
             emulated = "accel=tcg" in accel.get(where, "")
@@ -237,6 +241,16 @@ def main():
     for (where, b, scenario, rate), failure in missing.items():
         label = "max" if rate == 0 else f"{rate}/s"
         verdict[(where, b)].append(f"{scenario} {label}: {failure}")
+
+    if unexpected_loss:
+        print("## Runs that lost events where the base build lost none\n")
+        print("Position counts from 0 within a repetition; after is the build that ran just before.\n")
+        print("| where | scenario | rate | build | rep | position | after | lost |")
+        print("|---|---|---|---|---|---|---|---|")
+        for where, scenario, label, r in unexpected_loss:
+            print(f"| {where} | {scenario} | {label} | {r['build']} | {r['rep']} | {r['position']} "
+                  f"| {r.get('after') or '—'} | {r['lost']} |")
+        print()
 
     print("## Gates\n")
     print("| where | build | result |")

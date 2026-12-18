@@ -70,6 +70,11 @@ struct Plan {
     ready_timeout_s: u64,
     /// processes spawned by each namespace of the churn scenario
     churn_spawns: u64,
+    /// shuffles the builds of every repetition with this seed instead of
+    /// alternating their order, to tell an effect of a run's position or of
+    /// the build before it from one of the build itself
+    #[serde(default)]
+    shuffle_seed: Option<u64>,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -81,6 +86,8 @@ struct RunResult {
     rate: u64,
     rep: usize,
     position: usize,
+    /// build of the previous run of the same repetition
+    after: Option<String>,
     error: Option<String>,
     ready_ms: u64,
     spawned: u64,
@@ -321,12 +328,15 @@ fn run_plan(plan: &Plan) -> anyhow::Result<()> {
     for scenario in &plan.scenarios {
         for &rate in &plan.rates {
             for rep in 0..plan.reps {
-                // odd repetitions run in reverse, so that every build has the
-                // same mean position and linear drift favours none
                 let mut order: Vec<&Build> = plan.builds.iter().collect();
-                if !rep.is_multiple_of(2) {
+                if let Some(seed) = plan.shuffle_seed {
+                    shuffle(&mut order, run_seed(seed, scenario, rate, rep));
+                } else if !rep.is_multiple_of(2) {
+                    // odd repetitions run in reverse, so that every build has
+                    // the same mean position and linear drift favours none
                     order.reverse();
                 }
+                let mut after = None;
                 for (position, build) in order.into_iter().enumerate() {
                     set_host_user("alice")?;
                     let mut r = RunResult {
@@ -337,6 +347,7 @@ fn run_plan(plan: &Plan) -> anyhow::Result<()> {
                         rate,
                         rep,
                         position,
+                        after: after.replace(build.label.clone()),
                         ..Default::default()
                     };
                     if let Err(e) = run_one(plan, &exe, build, &mut r) {
@@ -350,6 +361,33 @@ fn run_plan(plan: &Plan) -> anyhow::Result<()> {
     }
     println!("BENCH-DONE");
     Ok(())
+}
+
+/// Seed of one repetition, the same whichever scenarios a job runs.
+fn run_seed(seed: u64, scenario: &str, rate: u64, rep: usize) -> u64 {
+    scenario
+        .bytes()
+        .map(u64::from)
+        .chain([rate, rep as u64])
+        .fold(seed, |h, v| splitmix64(h ^ v))
+}
+
+fn splitmix64(x: u64) -> u64 {
+    let mut z = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// Fisher-Yates shuffle driven by splitmix64, so that a plan's seed gives the
+/// same orders on every machine without a dependency.
+fn shuffle<T>(items: &mut [T], seed: u64) {
+    let mut state = seed;
+    for i in (1..items.len()).rev() {
+        state = splitmix64(state);
+        let j = (state % (i as u64 + 1)) as usize;
+        items.swap(i, j);
+    }
 }
 
 // --------------------------------------------------------------- one run --
@@ -919,4 +957,31 @@ fn ns_gen(args: &[String]) -> anyhow::Result<()> {
     println!("ns {} {user} {start} {}", mnt_ns_inum()?, now_ns());
     println!("spawned {n}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shuffle_is_a_seeded_permutation() {
+        let shuffled = |seed| {
+            let mut v: Vec<u32> = (0..5).collect();
+            shuffle(&mut v, seed);
+            v
+        };
+        let a = shuffled(run_seed(7, "host", 1000, 0));
+        assert_eq!(a, shuffled(run_seed(7, "host", 1000, 0)));
+        let mut sorted = a.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, (0..5).collect::<Vec<_>>());
+        // over many repetitions every build takes every position
+        let mut seen = [[false; 5]; 5];
+        for rep in 0..200 {
+            for (pos, &b) in shuffled(run_seed(7, "host", 1000, rep)).iter().enumerate() {
+                seen[b as usize][pos] = true;
+            }
+        }
+        assert!(seen.iter().flatten().all(|&s| s));
+    }
 }
