@@ -1,8 +1,8 @@
 # End-to-end benchmark of the fixes on the CI kernel matrix and on the
 # runners' own kernels. Fork-only, never merged upstream.
 #
-# Runs only for a push whose head commit message contains [kernel-bench],
-# pushed once the run has been approved. Five kunai builds run in every VM
+# Runs only for a push whose head commit message ends with the line
+# [kernel-bench], pushed once the run has been approved. Five kunai builds run in every VM
 # and on every host: main, each fix alone, and all fixes combined. See
 # scripts/bench/e2e/report.py for what is compared and gated.
 name: Bench E2E
@@ -25,7 +25,7 @@ env:
 
 jobs:
   build:
-    if: github.repository != 'kunai-project/kunai' && contains(github.event.head_commit.message, '[kernel-bench]')
+    if: github.repository != 'kunai-project/kunai' && endsWith(github.event.head_commit.message, '[kernel-bench]')
     name: Build ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
     strategy:

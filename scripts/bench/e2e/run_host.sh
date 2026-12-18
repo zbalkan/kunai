@@ -26,8 +26,6 @@ if [[ "$(id -u)" -ne 0 ]]; then
     exit 1
 fi
 
-cd "$(dirname "$0")"
-
 readonly KUNAI_CPUS=2
 
 fill_plan() {
@@ -61,6 +59,8 @@ main() {
     arch=$(uname -m)
     plan="${out}/plan-host-${arch}.json"
     fill_plan "${dist}" "$(realpath "$2")" "${plan}"
+    # arguments are resolved first, as they may be relative to the caller
+    cd "$(dirname "$0")"
     echo "kernel=$(uname -r) arch=${arch} accel=host" | tee "${out}/accel-${arch}-host.txt"
     "${dist}/bench-e2e" run "${plan}" | tee "${out}/console-${arch}-host.log"
     grep -E '^BENCH ' "${out}/console-${arch}-host.log" >"${out}/bench-${arch}-host.jsonl" || true
