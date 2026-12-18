@@ -24,7 +24,8 @@ jobs:
     if: >-
       github.repository != 'kunai-project/kunai' && (
       contains(github.event.head_commit.message, '[task:T1]') ||
-      contains(github.event.head_commit.message, '[task:T2]'))
+      contains(github.event.head_commit.message, '[task:T2]') ||
+      contains(github.event.head_commit.message, '[task:T4]'))
     name: Build ${{ matrix.label }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -69,6 +70,12 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           key: tasks-${{ matrix.label }}
+
+      - name: Check the harness
+        if: matrix.label == 'harness'
+        run: |
+          cargo clippy -p kunai --bin bench-e2e -- -D warnings
+          cargo test -p kunai --bin bench-e2e
 
       - name: Build
         run: |
@@ -157,3 +164,34 @@ jobs:
           path: trace
           retention-days: 30
 
+  t4:
+    needs: build
+    if: contains(github.event.head_commit.message, '[task:T4]')
+    name: "T4: workloads"
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+
+      - name: Run each workload
+        run: |
+          chmod +x dist/*
+          sudo scripts/bench/e2e/run_host.sh dist scripts/bench/tasks/plan-workloads.json results
+
+      - name: Summarize
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo '```'
+            cat dist/sha-*.txt
+            echo '```'
+            python3 scripts/bench/tasks/summarize_workloads.py results
+          } | tee -a "$GITHUB_STEP_SUMMARY"
