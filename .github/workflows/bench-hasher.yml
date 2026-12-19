@@ -1,0 +1,90 @@
+# Micro-benchmark of the hashers behind kunai's userland maps and sets:
+# SipHash (main), foldhash (fix/hasher-foldhash), FxHash (fix/hasher-fxhash)
+# and aHash. Fork-only, never merged upstream. All hashers run in one
+# binary on the same runner, see kunai/benches/hashers.rs.
+#
+# Runs only for a push whose head commit message ends with the line
+# [hasher-bench], pushed once the run has been approved. A run must finish
+# within 40 minutes.
+name: Bench hasher
+
+on:
+  push:
+    branches: ["bench/**"]
+
+concurrency:
+  group: bench-hasher-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  bench:
+    if: github.repository != 'kunai-project/kunai' && endsWith(github.event.head_commit.message, '[hasher-bench]')
+    name: Hashers ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-26.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install system tools
+        run: |
+          sudo apt update
+          sudo apt install -y libbpf-dev clang lld
+
+      - name: Install cargo-binstall
+        uses: cargo-bins/cargo-binstall@main
+
+      # the eBPF object is embedded in the kunai library the benchmark links
+      - name: Install Rust tools
+        run: |
+          cargo binstall -y bpf-linker
+          rustup toolchain install nightly
+          rustup component add rust-src --toolchain nightly
+
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: hasher-${{ matrix.arch }}
+
+      - name: Machine
+        run: |
+          set -eux
+          nproc
+          lscpu | grep -E 'Model name|MHz|L[123]' || true
+          uname -r
+
+      - name: Build
+        run: cargo bench -p kunai --bench hashers --no-run
+
+      - name: Run
+        run: cargo bench -p kunai --bench hashers -- --noplot | tee console.log
+
+      - name: Report
+        run: |
+          set -euo pipefail
+          python3 scripts/bench/hasher/report.py target/criterion report.md
+          {
+            echo "## Hashers on ${{ matrix.arch }}"
+            echo
+            cat report.md
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload results
+        uses: actions/upload-artifact@v4
+        with:
+          name: hasher-${{ matrix.arch }}
+          path: |
+            target/criterion
+            console.log
+            report.md
