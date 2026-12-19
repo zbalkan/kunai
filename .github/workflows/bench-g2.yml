@@ -37,7 +37,7 @@ jobs:
       - name: Build
         working-directory: scripts/bench/g2bench
         run: |
-          sudo apt-get update && sudo apt-get install -y musl-tools
+          sudo apt-get update && sudo apt-get install -y musl-tools lld
           rustup target add ${{ matrix.arch }}-unknown-linux-musl
           cargo build --release --target ${{ matrix.arch }}-unknown-linux-musl
       - name: Run
