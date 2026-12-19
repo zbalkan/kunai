@@ -22,6 +22,9 @@ use crate::util::{
 
 pub const DEFAULT_SEND_DATA_MIN_LEN: u64 = 256;
 pub const DEFAULT_MAX_BUFFERED_EVENTS: u16 = 1024;
+/// Longest time an event written to unbuffered output may wait before
+/// reaching it, as output is written in batches while events queue up.
+pub const DEFAULT_MAX_FLUSH_DELAY: Duration = Duration::from_millis(100);
 
 #[derive(Error, Debug)]
 pub enum Error {
@@ -61,6 +64,21 @@ pub struct Output {
     pub rotate_interval: Option<Duration>,
     pub max_size: Option<ByteSize>,
     pub buffered: bool,
+    /// Unbuffered output only: longest time an event may wait before being
+    /// written out, see [DEFAULT_MAX_FLUSH_DELAY].
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_opt_duration",
+        deserialize_with = "deserialize_opt_duration"
+    )]
+    pub max_flush_delay: Option<Duration>,
+}
+
+impl Output {
+    pub fn max_flush_delay(&self) -> Duration {
+        self.max_flush_delay.unwrap_or(DEFAULT_MAX_FLUSH_DELAY)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -84,7 +102,21 @@ pub struct Config {
     pub output: Output,
     pub scanner: Scanner,
     pub events: BTreeMap<bpf_events::Type, Event>,
+    /// How long the user and group tables of a mount namespace are reused
+    /// before /etc/passwd and /etc/group are checked again. Zero checks
+    /// them on every event; unset means [DEFAULT_ACCOUNT_TABLES_REFRESH].
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_opt_duration",
+        deserialize_with = "deserialize_opt_duration"
+    )]
+    pub account_tables_refresh: Option<Duration>,
 }
+
+/// Matches the time events already wait in the reader to be put in order,
+/// so that reused tables are no older than the events they describe.
+pub const DEFAULT_ACCOUNT_TABLES_REFRESH: Duration = Duration::from_millis(100);
 
 impl Default for Config {
     fn default() -> Self {
@@ -122,8 +154,10 @@ impl Default for Config {
                 rotate_size: None,
                 rotate_interval: None,
                 buffered: false,
+                max_flush_delay: None,
             },
             events,
+            account_tables_refresh: None,
         }
     }
 }
@@ -169,6 +203,11 @@ impl Config {
             .unwrap_or_else(uuid::Uuid::new_v4)
     }
 
+    pub fn account_tables_refresh(&self) -> Duration {
+        self.account_tables_refresh
+            .unwrap_or(DEFAULT_ACCOUNT_TABLES_REFRESH)
+    }
+
     pub fn harden(mut self, value: bool) -> Self {
         self.harden = value;
         self
@@ -186,6 +225,7 @@ impl Config {
             rotate_size: None,
             rotate_interval: None,
             buffered: false,
+            max_flush_delay: None,
         };
         self
     }
