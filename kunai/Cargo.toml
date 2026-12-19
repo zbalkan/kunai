@@ -46,6 +46,7 @@ magic-db = { workspace = true }
 object = { workspace = true, features = ["elf"] }
 procfs = { workspace = true }
 pure-magic = { workspace = true }
+rustc-hash = { workspace = true }
 serde = { workspace = true, features = ["derive", "rc"] }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }

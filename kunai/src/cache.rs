@@ -9,12 +9,12 @@ use lru_st::collections::LruHashMap;
 use md5::{Digest, Md5};
 use pure_magic::{DataReader, MagicDb, readers::DataRead};
 
+use crate::util::hash::HashMap;
 use serde::{Deserialize, Serialize};
 use sha1::Sha1;
 use sha2::{Sha256, Sha512};
 use std::{
     borrow::Cow,
-    collections::HashMap,
     fs::{self, File, OpenOptions},
     io::{self, SeekFrom},
     os::{

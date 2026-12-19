@@ -1,7 +1,7 @@
 /// This module contains the necessary structures to parse /etc/passwd
 /// and /etc/group files and provide API to query user and group information.
+use crate::util::hash::HashMap;
 use std::{
-    collections::HashMap,
     fs::File,
     io::{self, Read},
     num::ParseIntError,
