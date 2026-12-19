@@ -1,0 +1,191 @@
+# Experiments 1b and 2 of the 2026-12-19 branch assessment, fork-only.
+#
+# 1b (plan-burst.json): does a burst of files mapped executable, which kunai
+# hashes on its consumer thread, cause the event loss seen once in bench-e2e
+# run 50300125405? That loss hit four runners at the same time into their
+# jobs, together with about 670 mmap_exec and 225 read_config events of
+# other processes. 0, 100, 300 and 700 distinct 1 MiB files are mapped
+# halfway through a 1,000 spawns/s load, for main, Issue 5 and combined.
+#
+# 2 (plan-ramp.json): with Issue 3-4 in, which thread limits first? A
+# connect load, cheaper to generate than execs, at 10k to 80k ops/s and
+# flat out, for main and combined.
+#
+# Builds are pinned by commit. Runs only for a push whose head commit
+# message contains [bench-exp12].
+name: Bench experiments 1b and 2
+
+on:
+  push:
+    branches: ["bench/**"]
+
+concurrency:
+  group: bench-exp12-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  BASE_SHA: b634027548325cf061f98dd481714e572f7bb837
+  ISSUE_5_SHA: dc6dde885427457a7714dffc30c1eb1379a3ea2a
+  COMBINED_SHA: e8c2ef022fa59cd004225eabd91d719ea7e91b49
+
+jobs:
+  build:
+    if: github.repository != 'kunai-project/kunai' && contains(github.event.head_commit.message, '[bench-exp12]')
+    name: Build ${{ matrix.label }} ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: true
+      matrix:
+        arch: [x86_64, aarch64]
+        label: [harness, main, issue-5, combined]
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-26.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Select the commit
+        id: ref
+        run: |
+          set -euo pipefail
+          case "${{ matrix.label }}" in
+            harness) ref=HEAD ;;
+            main) ref="$BASE_SHA" ;;
+            issue-5) ref="$ISSUE_5_SHA" ;;
+            combined) ref="$COMBINED_SHA" ;;
+          esac
+          sha=$(git rev-parse "$ref")
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          git checkout -q --detach "$sha"
+          mkdir -p dist
+          echo "${{ matrix.label }} $ref $sha" | tee "dist/sha-${{ matrix.label }}.txt"
+
+      - name: Install system tools
+        run: |
+          sudo apt update
+          sudo apt install -y libbpf-dev clang lld musl-tools
+
+      - name: Install cargo-binstall
+        uses: cargo-bins/cargo-binstall@main
+
+      - name: Install Rust tools
+        run: |
+          cargo binstall -y bpf-linker
+          rustup toolchain install nightly
+          rustup component add rust-src --toolchain nightly
+          rustup target add ${{ matrix.arch }}-unknown-linux-musl
+
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: e2e-${{ matrix.label }}-${{ matrix.arch }}
+
+      - name: Build
+        run: |
+          set -euxo pipefail
+          target=${{ matrix.arch }}-unknown-linux-musl
+          if [ "${{ matrix.label }}" = harness ]; then
+            cargo build --release --target "$target" -p kunai --bin bench-e2e
+            cp "target/$target/release/bench-e2e" dist/
+          else
+            cargo build --release --target "$target" -p kunai --bin kunai
+            cp "target/$target/release/kunai" "dist/kunai-${{ matrix.label }}"
+          fi
+
+      - name: Upload build
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.arch }}-${{ matrix.label }}
+          path: dist
+
+  host:
+    needs: build
+    name: Host ${{ matrix.exp }} ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+        exp: [burst, ramp]
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-26.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-${{ matrix.arch }}-*
+          path: dist
+          merge-multiple: true
+
+      - name: Keep only the builds of the experiment
+        run: |
+          set -eu
+          # Issue 5 only matters to the burst experiment
+          if [ "${{ matrix.exp }}" = ramp ]; then rm -f dist/kunai-issue-5; fi
+          ls -l dist
+          nproc; uname -r; grep -m1 -E 'model name|^Model' /proc/cpuinfo || true
+
+      - name: Run the plan on the runner's kernel
+        run: |
+          chmod +x dist/*
+          sudo scripts/bench/e2e/run_host.sh dist scripts/bench/exp/plan-${{ matrix.exp }}.json results/${{ matrix.exp }}
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: exp-${{ matrix.arch }}-${{ matrix.exp }}
+          path: results
+
+      - name: Tables
+        if: always()
+        run: python3 scripts/bench/exp/analyze.py results/${{ matrix.exp }} || true
+
+  report:
+    needs: [build, host]
+    if: always() && needs.build.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: exp-*
+          path: results
+          merge-multiple: true
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+
+      - name: Report
+        # in the log as well, as the step summary is not available through the API
+        shell: bash
+        run: |
+          {
+            echo '### Builds'
+            echo '```'
+            grep -H . dist/sha-*.txt
+            echo '```'
+            for exp in burst ramp; do
+              echo "## $exp"
+              python3 scripts/bench/exp/analyze.py "results/$exp"
+            done
+          } | tee -a "$GITHUB_STEP_SUMMARY"

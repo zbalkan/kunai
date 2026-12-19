@@ -53,6 +53,13 @@ const FRESH_DIR: &str = "/tmp/bench-fixtures/fresh";
 const FRESH_TEMPLATE: &str = "/tmp/bench-fixtures/fresh-template";
 /// size of [FRESH_TEMPLATE], so that hashing it costs as much as a large binary
 const FRESH_SIZE: u64 = 20 << 20;
+/// distinct files mapped executable by the `burst` workload, none of which
+/// kunai has hashed when a run starts, as kunai is restarted for every run
+const BURST_DIR: &str = "/tmp/bench-fixtures/burst";
+/// size of each [BURST_DIR] file, that of a mid-sized shared library
+const BURST_FILE_SIZE: usize = 1 << 20;
+/// destination of the `connect` workload; a UDP connect sends nothing
+const CONNECT_DST: &str = "127.0.0.1:9";
 /// argument of the spawns that check whether kunai is ready, which a canary
 /// filter rule of every rule configuration prints
 const READY_MARK: &str = "bench-e2e-ready";
@@ -126,6 +133,13 @@ enum Workload {
     /// a new hard link of [FRESH_TEMPLATE] run once, so that every exec
     /// misses the hash cache
     Fresh,
+    /// `spawn`, plus, halfway through the load, the given number of distinct
+    /// [BURST_DIR] files mapped executable at once, as a package update or a
+    /// new container image does
+    Burst(u32),
+    /// a UDP socket connected and closed, one `connect` event without exec,
+    /// so that the load can outpace kunai
+    Connect,
 }
 
 impl Workload {
@@ -135,10 +149,16 @@ impl Workload {
             "exec" => Ok(Self::Exec),
             "files" => Ok(Self::Files),
             "fresh" => Ok(Self::Fresh),
-            _ => match s.strip_prefix("chain:") {
-                Some(d) => Ok(Self::Chain(d.parse().context("chain depth")?)),
-                None => bail!("unknown workload {s}"),
-            },
+            "connect" => Ok(Self::Connect),
+            _ => {
+                if let Some(d) = s.strip_prefix("chain:") {
+                    Ok(Self::Chain(d.parse().context("chain depth")?))
+                } else if let Some(n) = s.strip_prefix("burst:") {
+                    Ok(Self::Burst(n.parse().context("burst files")?))
+                } else {
+                    bail!("unknown workload {s}")
+                }
+            }
         }
     }
 
@@ -146,15 +166,20 @@ impl Workload {
     fn processes_per_spawn(self) -> u64 {
         match self {
             Self::Chain(depth) => u64::from(depth) + 1,
-            Self::Files => 0,
-            Self::Spawn | Self::Exec | Self::Fresh => 1,
+            Self::Files | Self::Connect => 0,
+            Self::Spawn | Self::Exec | Self::Fresh | Self::Burst(_) => 1,
         }
     }
 
     /// Whether the load switches to [LOAD_UID] once, instead of before every
     /// exec, which would add three `commit_creds` events per process.
     fn runs_as_load_uid(self) -> bool {
-        self != Self::Spawn
+        !matches!(self, Self::Spawn | Self::Burst(_))
+    }
+
+    /// Whether a spawn is an operation without a process, counted as `ops`.
+    fn counts_ops(self) -> bool {
+        matches!(self, Self::Files | Self::Connect)
     }
 }
 
@@ -176,6 +201,9 @@ struct RunResult {
     spawned: u64,
     /// file operations of the `files` workload
     ops: u64,
+    /// files the `burst` workload mapped executable, and how long it took
+    burst_files: u64,
+    burst_ms: f64,
     load_ms: u64,
     events: BTreeMap<String, u64>,
     events_total: u64,
@@ -417,7 +445,7 @@ fn run_plan(plan: &Plan) -> anyhow::Result<()> {
     fs::copy(std::env::current_exe()?, &exe)?;
     fs::set_permissions(FIXTURES, fs::Permissions::from_mode(0o755))?;
     fs::set_permissions(&exe, fs::Permissions::from_mode(0o755))?;
-    workload_fixtures(&exe)?;
+    workload_fixtures(&exe, &plan.workloads)?;
     host_fixtures("alice")?;
     let combos: Vec<(&RunConfig, &String, u64)> = plan
         .configs
@@ -834,6 +862,11 @@ fn parse_load_output(out: &str, r: &mut RunResult) -> anyhow::Result<Vec<NsWindo
         match f.as_slice() {
             ["spawned", n] => r.spawned = n.parse()?,
             ["ops", n] => r.ops = n.parse()?,
+            ["burst", n, from, to] => {
+                r.burst_files = n.parse()?;
+                let (from, to): (u128, u128) = (from.parse()?, to.parse()?);
+                r.burst_ms = to.saturating_sub(from) as f64 / 1e6;
+            }
             ["ns", mnt, user, start, end] => windows.push(NsWindow {
                 mnt: mnt.parse()?,
                 user: user.to_string(),
@@ -921,7 +954,23 @@ fn load_main(args: &[String]) -> anyhow::Result<()> {
                 drop_to_load_uid()?;
             }
             let start = now_ns();
+            let burst = match wl {
+                Workload::Burst(files) => {
+                    let half = Duration::from_secs(seconds) / 2;
+                    Some(thread::spawn(move || -> anyhow::Result<(u128, u64, u128)> {
+                        thread::sleep(half);
+                        let from = now_ns();
+                        let n = burst_once(files)?;
+                        Ok((from, n, now_ns()))
+                    }))
+                }
+                _ => None,
+            };
             let n = spawn_workers(&exe, wl, workers, interval, deadline, u64::MAX)?;
+            if let Some(b) = burst {
+                let (from, mapped, to) = b.join().map_err(|_| anyhow!("burst panicked"))??;
+                println!("burst {mapped} {from} {to}");
+            }
             println!("ns {} alice {start} {}", mnt_ns_inum()?, now_ns());
             print_counts(wl, n);
         }
@@ -984,7 +1033,7 @@ fn load_main(args: &[String]) -> anyhow::Result<()> {
 
 fn print_counts(wl: Workload, spawns: u64) {
     println!("spawned {}", spawns * wl.processes_per_spawn());
-    let ops = if wl == Workload::Files { spawns } else { 0 };
+    let ops = if wl.counts_ops() { spawns } else { 0 };
     println!("ops {ops}");
 }
 
@@ -1000,7 +1049,7 @@ fn drop_to_load_uid() -> anyhow::Result<()> {
 
 /// Directories and the large binary of the `files` and `fresh` workloads,
 /// owned or writable by [LOAD_UID], which runs them.
-fn workload_fixtures(exe: &Path) -> anyhow::Result<()> {
+fn workload_fixtures(exe: &Path, workloads: &[String]) -> anyhow::Result<()> {
     for dir in [FILES_DIR, FRESH_DIR] {
         fs::create_dir_all(dir)?;
         fs::set_permissions(dir, fs::Permissions::from_mode(0o1777))?;
@@ -1014,7 +1063,69 @@ fn workload_fixtures(exe: &Path) -> anyhow::Result<()> {
     fs::set_permissions(FRESH_TEMPLATE, fs::Permissions::from_mode(0o755))?;
     // the load may hard link it only as its owner, see fs.protected_hardlinks
     std::os::unix::fs::chown(FRESH_TEMPLATE, Some(LOAD_UID), Some(LOAD_UID))?;
+    let burst = workloads
+        .iter()
+        .filter_map(|w| match Workload::parse(w) {
+            Ok(Workload::Burst(n)) => Some(n),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0);
+    burst_fixtures(burst)
+}
+
+/// Writes `n` distinct [BURST_DIR] files, each with its own content, so that
+/// no two share a hash or an inode.
+fn burst_fixtures(n: u32) -> anyhow::Result<()> {
+    fs::create_dir_all(BURST_DIR)?;
+    fs::set_permissions(BURST_DIR, fs::Permissions::from_mode(0o755))?;
+    let mut buf = vec![0u8; BURST_FILE_SIZE];
+    for i in 0..n {
+        let path = burst_path(i);
+        if fs::metadata(&path).is_ok_and(|m| m.len() == BURST_FILE_SIZE as u64) {
+            continue;
+        }
+        let mut x = u64::from(i) ^ 0x6b75_6e61_6900_0000;
+        for chunk in buf.chunks_mut(8) {
+            x = splitmix64(x);
+            chunk.copy_from_slice(&x.to_le_bytes()[..chunk.len()]);
+        }
+        fs::write(&path, &buf)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+    }
     Ok(())
+}
+
+fn burst_path(i: u32) -> PathBuf {
+    Path::new(BURST_DIR).join(format!("lib{i:04}.so"))
+}
+
+/// Maps the first `n` [BURST_DIR] files executable, one after the other,
+/// and returns how many were mapped.
+fn burst_once(n: u32) -> anyhow::Result<u64> {
+    use std::os::fd::AsRawFd;
+    let mut mapped = 0;
+    for i in 0..n {
+        let file = fs::File::open(burst_path(i))?;
+        // SAFETY: a fresh private read-only mapping of a file we keep open,
+        // unmapped before the file is closed and never accessed
+        unsafe {
+            let addr = libc::mmap(
+                std::ptr::null_mut(),
+                BURST_FILE_SIZE,
+                libc::PROT_READ | libc::PROT_EXEC,
+                libc::MAP_PRIVATE,
+                file.as_raw_fd(),
+                0,
+            );
+            if addr == libc::MAP_FAILED {
+                bail!("mmap {}: {}", i, std::io::Error::last_os_error());
+            }
+            libc::munmap(addr, BURST_FILE_SIZE);
+        }
+        mapped += 1;
+    }
+    Ok(mapped)
 }
 
 /// `chain DEPTH`: starts `chain DEPTH-1` and waits for it, so that the last
@@ -1032,7 +1143,7 @@ fn chain_main(args: &[String]) -> anyhow::Result<()> {
 /// One spawn of `wl`; `id` makes the paths it uses unique within the load.
 fn spawn_once(exe: &Path, wl: Workload, id: &str) -> anyhow::Result<()> {
     match wl {
-        Workload::Spawn => {
+        Workload::Spawn | Workload::Burst(_) => {
             Command::new(exe)
                 .arg("true")
                 .uid(LOAD_UID)
@@ -1060,6 +1171,10 @@ fn spawn_once(exe: &Path, wl: Workload, id: &str) -> anyhow::Result<()> {
             let status = Command::new(&path).arg("true").status();
             fs::remove_file(&path)?;
             status?;
+        }
+        Workload::Connect => {
+            let sock = std::net::UdpSocket::bind("127.0.0.1:0")?;
+            sock.connect(CONNECT_DST)?;
         }
     }
     Ok(())
@@ -1220,6 +1335,17 @@ mod tests {
         assert!(Workload::parse("chain:").is_err());
         assert!(Workload::parse("chain:-1").is_err());
         assert!(Workload::parse("exe").is_err());
+    }
+
+    #[test]
+    fn burst_and_connect_parse() {
+        assert_eq!(Workload::parse("burst:700").ok(), Some(Workload::Burst(700)));
+        assert!(Workload::parse("burst:").is_err());
+        assert_eq!(Workload::parse("connect").ok(), Some(Workload::Connect));
+        assert!(!Workload::Burst(1).runs_as_load_uid());
+        assert_eq!(Workload::Burst(9).processes_per_spawn(), 1);
+        assert_eq!(Workload::Connect.processes_per_spawn(), 0);
+        assert!(Workload::Connect.counts_ops() && !Workload::Burst(1).counts_ops());
     }
 
     #[test]
