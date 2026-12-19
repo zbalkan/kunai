@@ -836,7 +836,7 @@ fn kunai_log(log: &str, r: &mut RunResult) {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(0);
             r.pipe_peak_bytes = log_field(line, "bytes=")
-                .and_then(|v| v.parse().ok())
+                .and_then(|v| v.trim_end_matches(',').parse().ok())
                 .unwrap_or(0);
         } else if line.contains(LOSS) {
             r.kunai_read = log_field(line, " read=").and_then(|v| v.parse().ok()).unwrap_or(0);
