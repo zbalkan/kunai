@@ -41,8 +41,8 @@ const LOAD_UID: u32 = 1000;
 const NAME_CHANGE_GRACE: Duration = Duration::from_millis(500);
 const OUT_FILE: &str = "/tmp/bench-kunai.json";
 const DRAIN_QUIET: Duration = Duration::from_millis(500);
-const DRAIN_CAP: Duration = Duration::from_secs(10);
-const STOP_TIMEOUT: Duration = Duration::from_secs(10);
+const DRAIN_CAP: Duration = Duration::from_secs(30);
+const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 const ERR_FILE: &str = "/tmp/bench-kunai.log";
 const FIXTURES: &str = "/tmp/bench-fixtures";
 /// where the `files` workload creates, renames and deletes its files
