@@ -1,0 +1,235 @@
+# Experiment 3 (E0, E1, E2): where the DIGISQUAD rule set (R1) spends its
+# extra consumer time. Fork-only, never merged upstream.
+#
+# Builds, from tmp/combined-v2, a plain release kunai and one with frame
+# pointers and symbols, and from this branch (combined + gene-stats
+# counters) a counter build. Then, natively on x86-64 and AArch64:
+#   E0/E1  replay the reference trace and a 10k+ exec trace with counters
+#   E2     time and profile `kunai replay --bench`, 5 repetitions, and
+#          profile live kunai (R0, R1 without rules, R1) at 1000 execs/s for
+#          12 s, 5 repetitions each
+name: Bench rule attribution
+
+on:
+  push:
+    branches: ["bench/rule-attribution"]
+    paths:
+      - ".github/workflows/bench-rule-attribution.yml"
+      - "scripts/bench/rules/**"
+  workflow_dispatch:
+
+concurrency:
+  group: bench-rule-attribution-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  COMBINED_REF: tmp/combined-v2
+  # run whose T2 job recorded the reference trace
+  TRACE_RUN_ID: "50353266295"
+  REPS: "5"
+
+permissions:
+  contents: read
+  # to download the reference trace of another run
+  actions: read
+
+jobs:
+  attribution:
+    name: Rule attribution ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-26.04-arm
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Record environment
+        run: |
+          mkdir -p dist
+          {
+            echo "harness $(git rev-parse HEAD)"
+            echo "combined $(git rev-parse "origin/$COMBINED_REF")"
+            echo "kernel $(uname -r)"
+            echo "cpus $(nproc)"
+            lscpu | grep -E 'Model name|^CPU\(s\)|Thread|MHz' || true
+          } | tee dist/env.txt
+
+      - name: Install system tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools libbpf-dev clang lld python3-yaml openssh-client curl
+          sudo apt-get install -y linux-tools-common "linux-tools-$(uname -r)" \
+            || sudo apt-get install -y linux-tools-common linux-tools-azure \
+            || sudo apt-get install -y linux-tools-common linux-tools-generic \
+            || echo "no perf package: profiles will be skipped"
+
+      - uses: cargo-bins/cargo-binstall@main
+
+      - name: Set up toolchains
+        run: |
+          cargo binstall -y bpf-linker
+          rustup toolchain install nightly-${{ matrix.arch }}-unknown-linux-gnu
+          rustup component add rust-src --toolchain nightly-${{ matrix.arch }}-unknown-linux-gnu
+          rustup target add ${{ matrix.arch }}-unknown-linux-musl
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: rule-attribution-${{ matrix.arch }}
+
+      - name: Build
+        shell: bash
+        run: |
+          set -euxo pipefail
+          target=${{ matrix.arch }}-unknown-linux-musl
+          # symbols and line tables keep the code the same
+          export CARGO_PROFILE_RELEASE_STRIP=false CARGO_PROFILE_RELEASE_DEBUG=line-tables-only
+          cargo build --release --target "$target" -p kunai --bin bench-e2e
+          cp "target/$target/release/bench-e2e" dist/
+          cargo build --release --target "$target" -p kunai --bin kunai --features gene-stats
+          cp "target/$target/release/kunai" dist/kunai-stats
+          git worktree add -q ../combined "origin/$COMBINED_REF"
+          cd ../combined
+          cargo build --release --target "$target" -p kunai --bin kunai
+          cp "target/$target/release/kunai" ../kunai/dist/kunai-plain
+          RUSTFLAGS="-C force-frame-pointers=yes" \
+            cargo build --release --target "$target" -p kunai --bin kunai
+          cp "target/$target/release/kunai" ../kunai/dist/kunai-fp
+
+      - name: Fetch the rule sets
+        run: scripts/bench/tasks/fetch_rules.sh rules | tee dist/rules-commits.txt
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: trace-reference
+          path: trace-ref
+          run-id: ${{ env.TRACE_RUN_ID }}
+          github-token: ${{ github.token }}
+
+      - name: Record a 10k-exec trace
+        shell: bash
+        run: |
+          sudo HOST_EXECS=10000 NS_EXECS=2000 scripts/bench/tasks/record_trace.sh dist/kunai-plain trace-big \
+            | tee trace-big.md
+          sudo chown -R "$(id -u):$(id -g)" trace-big
+
+      - name: Replay with counters, timings and profiles
+        shell: bash
+        run: |
+          set -euo pipefail
+          gunzip -c trace-ref/trace.json.gz >trace-ref.json
+          gunzip -c trace-big/trace.json.gz >trace-big.json
+          # kunai reads system information when it starts, even to replay
+          sudo sysctl -q kernel.perf_event_paranoid=-1
+          sudo sysctl -q kernel.kptr_restrict=0
+          for t in ref big; do
+            sudo scripts/bench/rules/replay_attr.sh dist rules "trace-$t.json" "out/replay-$t" "$REPS"
+          done
+          sudo chown -R "$(id -u):$(id -g)" out
+
+      - name: Profile live kunai
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p live-dist configs
+          cp dist/bench-e2e live-dist/
+          cp dist/kunai-fp live-dist/kunai-fp
+          sudo scripts/bench/tasks/make_configs.py dist/kunai-fp rules \
+            scripts/bench/rules/plan-live.json conf-plan.json configs
+          # R1N: R1's events and settings, with only the canary rule, so that
+          # R1N - R0 is the event configuration and R1 - R1N the rules
+          sudo python3 - configs/r1.yaml configs/r1n.yaml conf-plan.json scripts/bench/tasks/canary.kun <<'EOF'
+          import json, sys, yaml
+          src, dst, plan, canary = sys.argv[1:]
+          c = yaml.safe_load(open(src))
+          c["scanner"]["rules"] = [canary]
+          yaml.safe_dump(c, open(dst, "w"))
+          p = json.load(open(plan))
+          p["configs"].append({"label": "R1N", "path": dst})
+          json.dump(p, open(plan, "w"), indent=1)
+          EOF
+          sudo scripts/bench/rules/profile_live.sh live-dist scripts/bench/rules/plan-live.json conf-plan.json \
+            out/live R0 R1N R1
+          sudo chown -R "$(id -u):$(id -g)" out
+
+      - name: Report
+        if: always()
+        shell: bash
+        run: |
+          set -uo pipefail
+          r=scripts/bench/rules
+          {
+            echo "## Rule attribution, ${{ matrix.arch }}"
+            echo '```'
+            cat dist/env.txt dist/rules-commits.txt
+            echo "reference trace from run $TRACE_RUN_ID"
+            echo '```'
+            cat trace-big.md
+            for t in ref big; do
+              o="out/replay-$t"
+              [ -d "$o" ] || continue
+              n=$(wc -l <"trace-$t.json")
+              echo "## Trace $t: replay"
+              python3 "$r/summarize_replay.py" "$o" "$n"
+              python3 "$r/attribute.py" "trace-$t.json" R1="$o/stats-R1.json" R2="$o/stats-R2.json"
+              for s in R1 R2 R3; do
+                if [ -s "$o/perf-$s.script" ]; then
+                  echo "### Replay profile $s (frame pointers, $REPS runs)"
+                  python3 "$r/stack_shares.py" "$o/perf-$s.script"
+                fi
+              done
+            done
+            if [ -d out/live ]; then
+              echo "## Live kunai"
+              for l in R0 R1N R1; do
+                f=$(ls out/live/run-$l/bench-*.jsonl 2>/dev/null | head -1)
+                [ -n "$f" ] || continue
+                python3 - "$l" "$f" <<'EOF'
+          import json, statistics, sys
+          label, path = sys.argv[1:]
+          runs = [json.loads(l[6:]) for l in open(path) if l.startswith("BENCH ")]
+          per = [r["cpu_ns"].get("kunai-consumer", 0) / r["spawned"] / 1e3 for r in runs if r["spawned"]]
+          rd = [r["cpu_ns"].get("kunai-reader", 0) / r["spawned"] / 1e3 for r in runs if r["spawned"]]
+          sp = [r["spawned"] for r in runs]
+          lost = [r["lost"] for r in runs]
+          errs = sum(1 for r in runs if r.get("error"))
+          if per:
+              print(f"- {label}: {len(runs)} runs, spawned {min(sp)}–{max(sp)}, consumer CPU per process "
+                    f"median {statistics.median(per):.1f} µs (range {min(per):.1f}–{max(per):.1f}), reader "
+                    f"{statistics.median(rd):.1f} µs, lost {sum(lost)}, run errors {errs}")
+          print("  - per run consumer µs/process: " + ", ".join(f"{x:.1f}" for x in per))
+          EOF
+              done
+              for l in R0 R1N R1; do
+                if [ -s "out/live/perf-live-$l.script" ]; then
+                  echo "### Live profile $l (kunai-consumer, frame pointers)"
+                  python3 "$r/stack_shares.py" "out/live/perf-live-$l.script" kunai-consumer
+                fi
+              done
+            fi
+          } | tee -a "$GITHUB_STEP_SUMMARY" report.md
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rule-attribution-${{ matrix.arch }}
+          path: |
+            report.md
+            dist/env.txt
+            dist/rules-commits.txt
+            trace-big/trace.json.gz
+            out/**/stats-*.json
+            out/**/bench.txt
+            out/**/self-*.txt
+            out/live/run-*/bench-*.jsonl
+          if-no-files-found: warn
+          retention-days: 30

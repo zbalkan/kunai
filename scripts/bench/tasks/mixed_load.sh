@@ -27,8 +27,9 @@ if [[ "$(id -u)" -ne 0 ]]; then
     exit 1
 fi
 
-readonly HOST_EXECS=200
-readonly NS_EXECS=100
+# HOST_EXECS and NS_EXECS may be raised to record a larger trace
+readonly HOST_EXECS=${HOST_EXECS:-200}
+readonly NS_EXECS=${NS_EXECS:-100}
 readonly FILE_OPS=100
 readonly TMPFS_DIR=/dev/shm
 # names that match the rule sets' patterns without naming a real unit
