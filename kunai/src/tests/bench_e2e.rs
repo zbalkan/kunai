@@ -201,6 +201,21 @@ struct RunResult {
     spawned: u64,
     /// file operations of the `files` workload
     ops: u64,
+    /// output once kunai has exited, which includes what it wrote after the
+    /// drain window: total events and highest reported loss
+    final_events_total: u64,
+    final_lost: u64,
+    /// kunai's own counters in its last loss log line, which the reader logs
+    /// when the kernel reports lost samples: samples read and lost
+    kunai_read: u64,
+    kunai_lost: u64,
+    /// kernel-side event counts of that line (eBPF stats map, top five)
+    kunai_top: String,
+    /// other error lines of kunai's log, and a few distinct examples
+    kunai_errors: u64,
+    kunai_error_examples: Vec<String>,
+    /// kunai exited on SIGINT within [STOP_TIMEOUT]
+    stopped_cleanly: bool,
     /// files the `burst` workload mapped executable, and how long it took
     burst_files: u64,
     burst_ms: f64,
@@ -685,18 +700,68 @@ fn wait_ready(exe: &Path, timeout: Duration) -> anyhow::Result<Duration> {
     bail!("kunai produced no event within {timeout:?}, see {ERR_FILE}")
 }
 
-fn stop_kunai(child: &mut Child) {
+/// Stops kunai with SIGINT, killing it after [STOP_TIMEOUT]; true if it
+/// exited by itself.
+fn stop_kunai(child: &mut Child) -> bool {
     // SAFETY: plain syscall to our child
     unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
     let deadline = Instant::now() + STOP_TIMEOUT;
     while Instant::now() < deadline {
         if let Ok(Some(_)) = child.try_wait() {
-            return;
+            return true;
         }
         thread::sleep(Duration::from_millis(50));
     }
     let _ = child.kill();
     let _ = child.wait();
+    false
+}
+
+/// Counts the whole output once kunai has exited.
+fn final_output(r: &mut RunResult) {
+    let Ok(f) = fs::File::open(OUT_FILE) else {
+        return;
+    };
+    let mut t = Tail::default();
+    for line in BufReader::new(f).lines().map_while(Result::ok) {
+        t.line(&line, 0);
+    }
+    r.final_events_total = t.total;
+    r.final_lost = t.lost;
+}
+
+/// Value of `key=` in a log line, up to the next space.
+fn log_field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let start = line.find(key)? + key.len();
+    line[start..].split_whitespace().next()
+}
+
+/// Reads kunai's last loss counters and its other errors from its log.
+fn kunai_log(log: &str, r: &mut RunResult) {
+    const LOSS: &str = "some events have been lost";
+    const HINTS: &str = "most frequent events: ";
+    for line in log.lines() {
+        if line.contains(LOSS) {
+            r.kunai_read = log_field(line, " read=").and_then(|v| v.parse().ok()).unwrap_or(0);
+            r.kunai_lost = log_field(line, " lost=").and_then(|v| v.parse().ok()).unwrap_or(0);
+            if let Some(i) = line.find(HINTS) {
+                r.kunai_top = line[i + HINTS.len()..].trim().to_string();
+            }
+        } else if line.contains("ERROR") || line.contains("WARN") {
+            r.kunai_errors += 1;
+            // timestamps differ; keep what follows the level
+            let msg = line
+                .split_once(']')
+                .map_or(line, |(_, m)| m)
+                .trim()
+                .chars()
+                .take(160)
+                .collect::<String>();
+            if r.kunai_error_examples.len() < 5 && !r.kunai_error_examples.contains(&msg) {
+                r.kunai_error_examples.push(msg);
+            }
+        }
+    }
 }
 
 fn percentile(sorted: &[f64], p: f64) -> f64 {
@@ -730,10 +795,12 @@ fn run_one(
 
     let res = measure(plan, exe, pid, r);
     let stopping = Instant::now();
-    stop_kunai(&mut kunai);
+    r.stopped_cleanly = stop_kunai(&mut kunai);
     r.stop_ms = stopping.elapsed().as_millis() as u64;
+    final_output(r);
+    let log = fs::read_to_string(ERR_FILE).unwrap_or_default();
+    kunai_log(&log, r);
     if res.is_err() {
-        let log = fs::read_to_string(ERR_FILE).unwrap_or_default();
         let tail: Vec<&str> = log.lines().rev().take(5).collect();
         println!("BENCH-LOG {} {:?}", build.label, tail);
     }
@@ -1335,6 +1402,20 @@ mod tests {
         assert!(Workload::parse("chain:").is_err());
         assert!(Workload::parse("chain:-1").is_err());
         assert!(Workload::parse("exe").is_err());
+    }
+
+    #[test]
+    fn kunai_log_keeps_the_last_loss_counters() {
+        let log = "[2026-12-19T19:00:00Z ERROR kunai] some events have been lost in the way from kernel read=10 lost=2 loss-ratio=16.67% eps=1.00: consider. Filtering hints, most frequent events: execve=7, clone=5 \n\
+                   [2026-12-19T19:00:01Z ERROR kunai] some events have been lost in the way from kernel read=40 lost=9 loss-ratio=18.37% eps=2.00: consider. Filtering hints, most frequent events: execve=30, clone=20 \n\
+                   [2026-12-19T19:00:02Z WARN kunai] something else\n\
+                   [2026-12-19T19:00:03Z WARN kunai] something else\n";
+        let mut r = RunResult::default();
+        kunai_log(log, &mut r);
+        assert_eq!((r.kunai_read, r.kunai_lost), (40, 9));
+        assert_eq!(r.kunai_top, "execve=30, clone=20");
+        assert_eq!(r.kunai_errors, 2);
+        assert_eq!(r.kunai_error_examples, ["something else"]);
     }
 
     #[test]
