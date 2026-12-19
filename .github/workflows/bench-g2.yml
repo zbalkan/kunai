@@ -1,0 +1,62 @@
+# Microbenchmark of options G1 (one list collect per event) and G2 (one
+# RegexSet per field) against gene 0.9's current evaluation, on the R1
+# operands and the execve fields of the 10k-exec trace (run 50529525535),
+# and on generated inputs with diverse paths. Fork-only.
+name: Bench G1/G2
+
+on:
+  push:
+    branches: ["bench/rule-attribution"]
+    paths:
+      - ".github/workflows/bench-g2.yml"
+      - "scripts/bench/g2bench/**"
+  workflow_dispatch:
+
+concurrency:
+  group: bench-g2-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  g2:
+    name: G1/G2 ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-26.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        working-directory: scripts/bench/g2bench
+        run: |
+          sudo apt-get update && sudo apt-get install -y musl-tools
+          rustup target add ${{ matrix.arch }}-unknown-linux-musl
+          cargo build --release --target ${{ matrix.arch }}-unknown-linux-musl
+      - name: Run
+        working-directory: scripts/bench/g2bench
+        shell: bash
+        run: |
+          set -euo pipefail
+          b=target/${{ matrix.arch }}-unknown-linux-musl/release/g2bench
+          gunzip -kf execs.jsonl.gz
+          python3 gen_diverse.py 12338 diverse.jsonl
+          {
+            echo "## G1/G2, ${{ matrix.arch }}, $(git rev-parse --short HEAD)"
+            echo '```'
+            lscpu | grep -E 'Model name|^CPU\(s\)' || true
+            for input in execs diverse; do
+              for p in patterns patterns-merged; do
+                echo "--- input=$input patterns=$p"
+                "$b" "$p.json" "$input.jsonl" 9
+              done
+            done
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
