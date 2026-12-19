@@ -1,0 +1,10 @@
+# Prints the spawns the harness uses to check that kunai is ready, so that
+# readiness can be seen under rule sets that print only detections.
+name: bench.ready.canary
+type: filter
+match-on:
+  events:
+    kunai: [execve]
+matches:
+  $mark: .data.command_line ~= 'bench-e2e-ready'
+condition: $mark

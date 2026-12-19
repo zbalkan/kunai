@@ -1,0 +1,4 @@
+# DIGISQUAD rule files left out of R1, one file name per line.
+# A comment line of this rule reads "- note: on desktop, ...", which YAML
+# parses as a map, and kunai rejects it (task T1, run 50353266295).
+fs_usb_attack_device.file_create.detection.yaml
