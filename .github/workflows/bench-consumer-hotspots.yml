@@ -1,0 +1,71 @@
+name: Bench consumer hotspots
+
+on:
+  push:
+    branches: ["bench/consumer-hotspots"]
+    paths:
+      - "kunai/src/bin/main.rs"
+      - "kunai/src/bin/tests/perf_investigation.rs"
+      - ".github/workflows/bench-consumer-hotspots.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench-consumer-hotspots-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  probes:
+    name: Hotspot probes ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-26.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Record environment
+        run: |
+          git rev-parse HEAD
+          uname -a
+          lscpu
+          rustc --version
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo
+            ~/.rustup
+            target
+          key: ${{ runner.os }}-${{ matrix.arch }}-hotspot-probe-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+      - name: Install system tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools libbpf-dev clang lld
+      - uses: cargo-bins/cargo-binstall@main
+      - name: Set up eBPF toolchain
+        run: |
+          cargo binstall -y bpf-linker
+          rustup toolchain install nightly-${{ matrix.arch }}-unknown-linux-gnu
+          rustup component add rust-src --toolchain nightly-${{ matrix.arch }}-unknown-linux-gnu
+      - name: Run actual userland diagnostic paths
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --locked --release -p kunai --bin kunai perf_investigation:: -- --ignored --nocapture --test-threads=1 2>&1 | tee hotspot-probes.log
+      - name: Upload diagnostic log
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: hotspot-probes-${{ matrix.arch }}
+          path: hotspot-probes.log
+          if-no-files-found: warn
