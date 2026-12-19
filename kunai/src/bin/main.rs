@@ -4513,6 +4513,8 @@ fn main() -> Result<(), anyhow::Error> {
 
 #[cfg(test)]
 mod tests {
+    mod perf_investigation;
+
     use super::*;
     use kunai::util::NS_PER_SEC;
 
