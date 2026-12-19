@@ -249,6 +249,12 @@ struct RunResult {
     burst_hash_errors: u64,
     exec_hash_errors: u64,
     hash_error_examples: Vec<String>,
+    /// kunai's peak resident memory (VmHWM) just before it is stopped, KiB
+    kunai_vm_hwm_kb: u64,
+    /// peak events and bytes held by the reader's pipe, from kunai's log
+    /// (builds that log it)
+    pipe_peak_events: u64,
+    pipe_peak_bytes: u64,
 }
 
 fn main() {
@@ -825,7 +831,14 @@ fn kunai_log(log: &str, r: &mut RunResult) {
     const LOSS: &str = "some events have been lost";
     const HINTS: &str = "most frequent events: ";
     for line in log.lines() {
-        if line.contains(LOSS) {
+        if line.contains("reader pipe peak:") {
+            r.pipe_peak_events = log_field(line, "events=")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            r.pipe_peak_bytes = log_field(line, "bytes=")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+        } else if line.contains(LOSS) {
             r.kunai_read = log_field(line, " read=").and_then(|v| v.parse().ok()).unwrap_or(0);
             r.kunai_lost = log_field(line, " lost=").and_then(|v| v.parse().ok()).unwrap_or(0);
             if let Some(i) = line.find(HINTS) {
@@ -878,6 +891,14 @@ fn run_one(
     let pid = kunai.id();
 
     let res = measure(plan, exe, pid, r);
+    r.kunai_vm_hwm_kb = fs::read_to_string(format!("/proc/{pid}/status"))
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("VmHWM:"))
+                .and_then(|v| v.split_whitespace().next()?.parse().ok())
+        })
+        .unwrap_or(0);
     let stopping = Instant::now();
     r.stopped_cleanly = stop_kunai(&mut kunai);
     r.stop_ms = stopping.elapsed().as_millis() as u64;

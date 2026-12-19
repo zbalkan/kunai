@@ -14,6 +14,8 @@ and build, prints the median over repetitions, and the range, of:
   cons%     consumer CPU as a share of the load's duration
   blk%      reader wchan samples in a futex wait (blocked on the consumer)
   p50/p99/max  delay from event time to its line being readable, ms
+  rssMB     kunai's peak resident memory (VmHWM), MiB
+  pipeMB    peak bytes held by the reader's pipe, MiB (elastic build only)
 and, summed over repetitions, the hash checks: burst mmap_exec events,
 wrong sha256, hash errors, and execve exe hash errors.
 """
@@ -52,6 +54,8 @@ def derive(r):
         "p50": r.get("delay_ms_p50", 0.0),
         "p99": r.get("delay_ms_p99", 0.0),
         "max": r.get("delay_ms_max", 0.0),
+        "rssMB": r.get("kunai_vm_hwm_kb", 0) / 1024,
+        "pipeMB": r.get("pipe_peak_bytes", 0) / 2**20,
     }
 
 
@@ -69,7 +73,8 @@ def main():
     cells = defaultdict(list)
     for r in rs:
         cells[(r["where"], r["workload"], r["build"])].append(r)
-    cols = ["lost%", "cons", "hash", "total", "cons%", "blk%", "p50", "p99", "max"]
+    cols = ["lost%", "cons", "hash", "total", "cons%", "blk%", "p50", "p99", "max",
+            "rssMB", "pipeMB"]
     print("### Medians (range) per cell\n")
     print("| machine/cpus | workload | build | n | " + " | ".join(cols)
           + " | burst ev | wrong | err | exec err |")

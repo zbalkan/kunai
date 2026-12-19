@@ -4,7 +4,8 @@
 # the consumer hashes them itself. This compares the combined build
 # (e8c2ef0, the fix's baseline) with the fix on the same burst plan, with
 # kunai on 2 CPUs (as in experiment 1b) and on 3, and checks the reported
-# hashes against the files' content. Fork-only. Runs only for a push whose
+# hashes against the files' content. elastic adds fix/reader-elastic-buffer
+# (the reader keeps reading while the consumer queue is full, up to 64 MiB). Fork-only. Runs only for a push whose
 # head commit message contains [bench-hash].
 name: Bench async file hashing
 
@@ -20,6 +21,7 @@ env:
   CARGO_TERM_COLOR: always
   COMBINED_SHA: e8c2ef022fa59cd004225eabd91d719ea7e91b49
   ASYNC_SHA: da1ddcdb51d11ee9c450b691938a15f0bfebb9c3
+  ELASTIC_SHA: 9ebf01efddc4f4f320d536b8111a05abb0ed36f1
 
 jobs:
   build:
@@ -31,7 +33,7 @@ jobs:
       fail-fast: true
       matrix:
         arch: [x86_64, aarch64]
-        label: [harness, combined, async]
+        label: [harness, combined, async, elastic]
         include:
           - arch: x86_64
             runner: ubuntu-latest
@@ -51,6 +53,7 @@ jobs:
             harness) ref=HEAD ;;
             combined) ref="$COMBINED_SHA" ;;
             async) ref="$ASYNC_SHA" ;;
+            elastic) ref="$ELASTIC_SHA" ;;
           esac
           sha=$(git rev-parse "$ref")
           echo "sha=$sha" >> "$GITHUB_OUTPUT"

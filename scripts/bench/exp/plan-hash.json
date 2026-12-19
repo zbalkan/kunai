@@ -5,7 +5,6 @@
   ],
   "workloads": [
     "burst:0",
-    "burst:100",
     "burst:300",
     "burst:700"
   ],
