@@ -79,3 +79,9 @@ codegen-units = 1
 [profile.release.package.kunai-ebpf]
 debug = 2
 codegen-units = 1
+
+# fork-only (bench/rule-attribution): gene 0.9.0 with the scan-stats counters,
+# identical to the crates.io release unless kunai's gene-stats feature is on
+[patch.crates-io]
+gene = { git = "https://github.com/zbalkan/gene-rs", rev = "db987726001ec138247cd011b108306dccab23c9" }
+gene_derive = { git = "https://github.com/zbalkan/gene-rs", rev = "db987726001ec138247cd011b108306dccab23c9" }

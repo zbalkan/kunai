@@ -3162,6 +3162,12 @@ struct ReplayOpt {
     #[arg(long)]
     bench: bool,
 
+    /// Writes the rule engine's per-rule and per-operand counters, as JSON,
+    /// to FILE (fork-only, needs the gene-stats feature)
+    #[cfg(feature = "gene-stats")]
+    #[arg(long, value_name = "FILE")]
+    rule_stats: Option<PathBuf>,
+
     /// Detection/filtering rule file or directory. Directories are scanned for files with
     /// extensions: .kun, .kunai, .gen, .gene. Supersedes configuration file.
     #[arg(short, long, value_name = "FILE|DIR")]
@@ -3801,6 +3807,10 @@ impl Command {
         let bench = o.bench;
         let all = o.all;
         let log_files = o.log_files.clone();
+        #[cfg(feature = "gene-stats")]
+        let rule_stats = o.rule_stats.clone();
+        #[cfg(feature = "gene-stats")]
+        gene::stats::reset();
         let conf: Config = o.try_into()?;
         let mut kunai_scan_time = Duration::new(0, 0);
         let mut data_size = ByteSize::from_bytes(0);
@@ -3845,6 +3855,12 @@ impl Command {
             );
             println!("scan duration: {kunai_scan_time:?}");
             println!("scan throughput: {throughput}/s");
+        }
+
+        #[cfg(feature = "gene-stats")]
+        if let Some(path) = rule_stats {
+            let report = gene::stats::report(&c.sink.engine);
+            serde_json::to_writer(fs::File::create(&path)?, &report)?;
         }
 
         Ok(())

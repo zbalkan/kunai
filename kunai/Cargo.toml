@@ -67,6 +67,10 @@ sha2 = { workspace = true }
 gene = { workspace = true, features = ["uuid"] }
 gene_derive = { workspace = true }
 
+[features]
+# fork-only: rule-engine counters for `kunai replay --rule-stats`
+gene-stats = ["gene/scan-stats"]
+
 [dev-dependencies]
 tempfile = "3.12.0"
 
