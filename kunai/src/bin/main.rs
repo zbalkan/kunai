@@ -928,7 +928,8 @@ struct EventSink<'s> {
     killed_tasks: LruHashSet<uuid::Uuid>,
     output: Output,
     file_scanner: Option<Scanner<'s>>,
-    magic_db: MagicDb,
+    // shared with the hash workers, see Caches::start_hash_workers
+    magic_db: Arc<MagicDb>,
     // used to check if we must generate FileScan events
     scan_events_enabled: bool,
     // actions target live processes and files, so replay disables them
@@ -973,6 +974,25 @@ fn flush_pending(output: &mut Output, pending: &mut Option<time::Instant>) {
 }
 
 impl EventSink<'_> {
+    /// Starts hashing a file that an event coming later needs, see
+    /// [cache::Caches::prefetch_hashes_in_ns]. Failures are left to that event.
+    fn prefetch_hashes_in_ns(&mut self, ns: Option<Mnt>, p: &cache::Path) {
+        let Some(ns) = ns else {
+            return;
+        };
+        let (output, pending) = (&mut self.output, &mut self.pending_since);
+        let before_read = || flush_pending(output, pending);
+        if let Err(e) = self
+            .caches
+            .prefetch_hashes_in_ns(ns, p, &self.magic_db, before_read)
+        {
+            debug!(
+                "failed to prefetch hashes of {}: {e}",
+                p.as_path().display()
+            );
+        }
+    }
+
     fn get_hashes_in_ns(&mut self, ns: Option<Mnt>, p: &cache::Path) -> Arc<Hashes> {
         if let Some(ns) = ns {
             // reading a file can block for long, output must not wait on it
@@ -1357,7 +1377,9 @@ impl EventConsumer<'_> {
                 killed_tasks: LruHashSet::with_max_entries(512),
                 output,
                 file_scanner: None,
-                magic_db: magic_db::load().map_err(|e| anyhow!("failed to open magic-db: {e}"))?,
+                magic_db: Arc::new(
+                    magic_db::load().map_err(|e| anyhow!("failed to open magic-db: {e}"))?,
+                ),
                 scan_events_enabled,
                 actions_enabled: true,
                 flush_when_idle: false,
@@ -2195,7 +2217,7 @@ impl EventConsumer<'_> {
     fn handle_hash_event(&mut self, info: StdEventInfo, bpf_data: bpf_events::HashData) {
         let opt_mnt_ns = Self::task_mnt_ns(&info.bpf);
         self.sink
-            .get_hashes_in_ns(opt_mnt_ns, &cache::Path::from(&bpf_data.path));
+            .prefetch_hashes_in_ns(opt_mnt_ns, &cache::Path::from(&bpf_data.path));
     }
 
     fn build_task_additional_info(
@@ -2662,6 +2684,10 @@ impl Stats {
 const EVENT_HOLD: Duration = Duration::from_millis(100);
 
 const CONSUMER_QUEUE_SIZE: usize = 512;
+
+/// Threads hashing files for the consumer at most, fewer if fewer CPUs are
+/// available to kunai.
+const MAX_HASH_WORKERS: usize = 4;
 
 /// Number of past timestamps the consumer checks event order against.
 #[cfg(debug_assertions)]
@@ -3928,6 +3954,14 @@ impl Command {
 
     fn consume(mut cons: EventConsumer, receiver: Receiver<EbpfEvent>) {
         cons.sink.flush_when_idle = true;
+        // files are hashed while their events wait in the reader's pipe
+        let workers = thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(MAX_HASH_WORKERS);
+        let magic_db = Arc::clone(&cons.sink.magic_db);
+        if let Err(e) = cons.sink.caches.start_hash_workers(workers, magic_db) {
+            warn!("failed to start hash workers, hashing on the consumer: {e}");
+        }
         #[cfg(debug_assertions)]
         let mut last_ts = 0;
         #[cfg(debug_assertions)]
@@ -4545,7 +4579,7 @@ mod tests {
                 killed_tasks: LruHashSet::with_max_entries(16),
                 output: Output::Memory(Vec::new()),
                 file_scanner: None,
-                magic_db: magic_db::load().unwrap(),
+                magic_db: Arc::new(magic_db::load().unwrap()),
                 scan_events_enabled: false,
                 actions_enabled: true,
                 flush_when_idle: false,
