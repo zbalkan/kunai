@@ -159,7 +159,8 @@ jobs:
         run: |
           chmod +x dist/*
           sudo scripts/bench/e2e/run_host.sh dist plan.json results ${{ matrix.scenario }}
-          cp rules-commits.txt results/
+          # results/ belongs to root, as run_host.sh runs under sudo
+          sudo cp rules-commits.txt results/
 
       - name: Upload results
         if: always()
@@ -271,7 +272,7 @@ jobs:
             echo '### Builds and rules'
             echo '```'
             cat dist/sha-*.txt
-            sort -u results/rules-commits.txt
+            sort -u results/rules-commits.txt 2>/dev/null || echo 'rule commits missing'
             echo '```'
             python3 scripts/bench/hasher/report_rules.py results main
             echo '### Hashing share of the consumer (x86_64, container, highest load, R2)'
