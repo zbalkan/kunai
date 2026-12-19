@@ -1,0 +1,312 @@
+# What the hasher does to kunai as a whole: main against fix/hasher-foldhash
+# and fix/hasher-fxhash with the end-to-end harness on the runners' own
+# kernels, perf profiles of the consumer thread of main and FxHash, and the
+# hasher-only experiments of scripts/bench/hasher/parts. Fork-only, never
+# merged upstream, within 40 minutes. No kernel matrix: the change is
+# userland only.
+#
+# Runs only for a push whose head commit message ends with the line
+# [hasher-e2e], pushed once the run has been approved.
+name: Bench hasher E2E
+
+on:
+  push:
+    branches: ["bench/**"]
+
+concurrency:
+  group: bench-hasher-e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  BASE_REF: main
+  FOLDHASH_REF: fix/hasher-foldhash
+  FXHASH_REF: fix/hasher-fxhash
+
+jobs:
+  build:
+    if: github.repository != 'kunai-project/kunai' && endsWith(github.event.head_commit.message, '[hasher-e2e]')
+    name: Build ${{ matrix.label }} ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: true
+      matrix:
+        arch: [x86_64, aarch64]
+        label: [harness, main, foldhash, fxhash]
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-26.04-arm
+          - { arch: x86_64, runner: ubuntu-latest, label: profile-main }
+          - { arch: x86_64, runner: ubuntu-latest, label: profile-fxhash }
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Select the commit
+        run: |
+          set -euo pipefail
+          case "${{ matrix.label }}" in
+            harness) ref=HEAD ;;
+            main|profile-main) ref="origin/$BASE_REF" ;;
+            foldhash) ref="origin/$FOLDHASH_REF" ;;
+            fxhash|profile-fxhash) ref="origin/$FXHASH_REF" ;;
+          esac
+          sha=$(git rev-parse "$ref")
+          git checkout -q --detach "$sha"
+          mkdir -p dist
+          echo "${{ matrix.label }} $ref $sha" | tee "dist/sha-${{ matrix.label }}.txt"
+
+      - name: Install system tools
+        run: |
+          sudo apt update
+          sudo apt install -y libbpf-dev clang lld musl-tools
+
+      - name: Install cargo-binstall
+        uses: cargo-bins/cargo-binstall@main
+
+      - name: Install Rust tools
+        run: |
+          cargo binstall -y bpf-linker
+          rustup toolchain install nightly
+          rustup component add rust-src --toolchain nightly
+          rustup target add ${{ matrix.arch }}-unknown-linux-musl
+
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: hasher-e2e-${{ matrix.label }}-${{ matrix.arch }}
+
+      - name: Build
+        run: |
+          set -euxo pipefail
+          target=${{ matrix.arch }}-unknown-linux-musl
+          case "${{ matrix.label }}" in
+            harness)
+              cargo build --release --target "$target" -p kunai --bin bench-e2e
+              cp "target/$target/release/bench-e2e" dist/
+              ;;
+            profile-*)
+              # symbols and line tables for perf; neither changes the code
+              # generated, so this is the measured build
+              CARGO_PROFILE_RELEASE_STRIP=false \
+              CARGO_PROFILE_RELEASE_DEBUG=line-tables-only \
+                cargo build --release --target "$target" -p kunai --bin kunai
+              cp "target/$target/release/kunai" "dist/kunai-${{ matrix.label }}"
+              ;;
+            *)
+              cargo build --release --target "$target" -p kunai --bin kunai
+              cp "target/$target/release/kunai" "dist/kunai-${{ matrix.label }}"
+              ;;
+          esac
+
+      - name: Upload build
+        uses: actions/upload-artifact@v4
+        with:
+          # profile builds are kept apart so that no repetition picks them up
+          name: ${{ startsWith(matrix.label, 'profile') && 'profile' || 'dist' }}-${{ matrix.arch }}-${{ matrix.label }}
+          path: dist
+
+  host:
+    needs: build
+    name: Host ${{ matrix.scenario }} ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+        # one machine per scenario; every machine runs all three builds in
+        # alternating order, so builds are never compared across machines
+        scenario: [host, container, account]
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-26.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-${{ matrix.arch }}-*
+          path: dist
+          merge-multiple: true
+
+      - name: Run the plan on the runner's kernel
+        run: |
+          chmod +x dist/*
+          sudo scripts/bench/e2e/run_host.sh dist scripts/bench/hasher/plan-e2e-host.json results ${{ matrix.scenario }}
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-${{ matrix.arch }}-host-${{ matrix.scenario }}
+          path: results
+
+  profile:
+    needs: build
+    name: Profile consumer x86_64
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install perf
+        run: |
+          sudo apt update
+          sudo apt install -y linux-tools-common "linux-tools-$(uname -r)" \
+            || sudo apt install -y linux-tools-common linux-tools-azure \
+            || sudo apt install -y linux-tools-common linux-tools-generic
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-x86_64-harness
+          path: harness
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: profile-x86_64-*
+          path: builds
+          merge-multiple: true
+
+      # both builds on the same machine, one after the other
+      - name: Profile
+        run: |
+          set -euxo pipefail
+          for label in main fxhash; do
+            mkdir -p "dist-$label"
+            cp harness/bench-e2e "dist-$label/"
+            cp "builds/kunai-profile-$label" "dist-$label/kunai-$label"
+            chmod +x "dist-$label"/*
+            sudo scripts/bench/e2e/profile_host.sh "dist-$label" scripts/bench/hasher/plan-profile.json "profile-$label"
+          done
+
+      - name: Upload profiles
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: profiles-x86_64
+          path: profile-*
+
+  parts:
+    if: github.repository != 'kunai-project/kunai' && endsWith(github.event.head_commit.message, '[hasher-e2e]')
+    name: Hasher parts ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-26.04-arm
+    defaults:
+      run:
+        working-directory: scripts/bench/hasher/parts
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Machine
+        run: |
+          nproc
+          lscpu | grep -E 'Model name|Flags' | cut -c1-200
+
+      - name: Counts and steady-state churn
+        run: |
+          set -euo pipefail
+          for e in rehash probes locality seeds; do
+            echo "### $e"
+            cargo run -q --release --example "$e"
+          done | tee parts.txt
+
+      - name: Hash cost and latency
+        run: cargo bench --bench parts --bench latency -- --noplot | tee -a parts.txt
+
+      # aHash's AES path is compiled in only with the aes target feature
+      - name: aHash with AES
+        run: |
+          RUSTFLAGS="-C target-feature=+aes" CARGO_TARGET_DIR=target-aes \
+            cargo bench --bench parts --bench latency -- --noplot ahash | tee -a parts.txt
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: parts-${{ matrix.arch }}
+          path: scripts/bench/hasher/parts/parts.txt
+
+  report:
+    needs: [build, host, profile, parts]
+    if: always() && needs.build.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: e2e-*
+          path: results
+          merge-multiple: true
+
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: profiles-x86_64
+          path: .
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-x86_64-*
+          path: dist
+          merge-multiple: true
+
+      - name: Report
+        # in the log as well, as the step summary is not available through the API
+        shell: bash
+        run: |
+          {
+            echo '### Builds'
+            echo '```'
+            cat dist/sha-*.txt
+            echo '```'
+            python3 scripts/bench/e2e/report.py results main || true
+            echo '### Consumer CPU per event, every run'
+            echo '```'
+            python3 - <<'PY'
+          import json, glob, statistics, collections
+          rows = collections.defaultdict(list)
+          for f in glob.glob("results/bench-*.jsonl"):
+              for line in open(f):
+                  if line.startswith("BENCH "):
+                      r = json.loads(line[6:])
+                      if r["error"] or not r["events_total"]:
+                          continue
+                      key = (r["arch"], r["scenario"], r["rate"], r["build"])
+                      rows[key].append(r["cpu_ns"].get("kunai-consumer", 0) / r["events_total"])
+          for k in sorted(rows):
+              v = rows[k]
+              print(*k, f"n={len(v)}", "ns/event median %.0f min %.0f max %.0f" % (statistics.median(v), min(v), max(v)))
+          PY
+            echo '```'
+            echo '### Hashing share of the consumer (x86_64, container, highest load)'
+            echo '```'
+            python3 scripts/bench/hasher/profile_share.py profile-main profile-fxhash || echo 'profiles missing'
+            for p in profile-main profile-fxhash; do
+              echo "--- $p BENCH"
+              cat "$p"/bench-*.jsonl 2>/dev/null || true
+              echo "--- $p self time, top"
+              sed -n '1,60p' "$p/self.txt" 2>/dev/null | grep -E '^ +[0-9.]+%' | cut -c1-200 || true
+            done
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"

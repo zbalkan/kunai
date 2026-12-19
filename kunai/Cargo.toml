@@ -17,6 +17,11 @@ path = "src/bin/main.rs"
 name = "tests"
 path = "src/tests/kernel.rs"
 
+# end-to-end benchmark, fork-only: runs as init of a test VM or as root on a host
+[[bin]]
+name = "bench-e2e"
+path = "src/tests/bench_e2e.rs"
+
 [dependencies]
 # Aya deps
 aya = { workspace = true }
