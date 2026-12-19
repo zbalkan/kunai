@@ -1,0 +1,177 @@
+# Qualification of fix/async-file-hashing (hash files on worker threads,
+# not on the consumer). Experiment 1b showed that a burst of cold 1 MiB
+# files mapped executable loses 11-35% of events on every build, because
+# the consumer hashes them itself. This compares the combined build
+# (e8c2ef0, the fix's baseline) with the fix on the same burst plan, with
+# kunai on 2 CPUs (as in experiment 1b) and on 3, and checks the reported
+# hashes against the files' content. Fork-only. Runs only for a push whose
+# head commit message contains [bench-hash].
+name: Bench async file hashing
+
+on:
+  push:
+    branches: ["bench/**"]
+
+concurrency:
+  group: bench-hash-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  COMBINED_SHA: e8c2ef022fa59cd004225eabd91d719ea7e91b49
+  ASYNC_SHA: da1ddcdb51d11ee9c450b691938a15f0bfebb9c3
+
+jobs:
+  build:
+    if: github.repository != 'kunai-project/kunai' && contains(github.event.head_commit.message, '[bench-hash]')
+    name: Build ${{ matrix.label }} ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: true
+      matrix:
+        arch: [x86_64, aarch64]
+        label: [harness, combined, async]
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-26.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Select the commit
+        id: ref
+        run: |
+          set -euo pipefail
+          case "${{ matrix.label }}" in
+            harness) ref=HEAD ;;
+            combined) ref="$COMBINED_SHA" ;;
+            async) ref="$ASYNC_SHA" ;;
+          esac
+          sha=$(git rev-parse "$ref")
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          git checkout -q --detach "$sha"
+          mkdir -p dist
+          echo "${{ matrix.label }} $ref $sha" | tee "dist/sha-${{ matrix.label }}.txt"
+
+      - name: Install system tools
+        run: |
+          sudo apt update
+          sudo apt install -y libbpf-dev clang lld musl-tools
+
+      - name: Install cargo-binstall
+        uses: cargo-bins/cargo-binstall@main
+
+      - name: Install Rust tools
+        run: |
+          cargo binstall -y bpf-linker
+          rustup toolchain install nightly
+          rustup component add rust-src --toolchain nightly
+          rustup target add ${{ matrix.arch }}-unknown-linux-musl
+
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: e2e-${{ matrix.label }}-${{ matrix.arch }}
+
+      - name: Build
+        run: |
+          set -euxo pipefail
+          target=${{ matrix.arch }}-unknown-linux-musl
+          if [ "${{ matrix.label }}" = harness ]; then
+            cargo build --release --target "$target" -p kunai --bin bench-e2e
+            cp "target/$target/release/bench-e2e" dist/
+          else
+            cargo build --release --target "$target" -p kunai --bin kunai
+            cp "target/$target/release/kunai" "dist/kunai-${{ matrix.label }}"
+          fi
+
+      - name: Upload build
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.arch }}-${{ matrix.label }}
+          path: dist
+
+  host:
+    needs: build
+    name: Host ${{ matrix.cpus }} CPUs ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+        cpus: [2, 3]
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-26.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-${{ matrix.arch }}-*
+          path: dist
+          merge-multiple: true
+
+      - name: Keep only the builds of the experiment
+        run: |
+          set -eu
+          ls -l dist
+          nproc; uname -r; grep -m1 -E 'model name|^Model' /proc/cpuinfo || true
+
+      - name: Run the plan on the runner's kernel
+        run: |
+          chmod +x dist/*
+          sudo KUNAI_CPUS=${{ matrix.cpus }} scripts/bench/e2e/run_host.sh dist scripts/bench/exp/plan-hash.json results/cpus${{ matrix.cpus }}
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hash-${{ matrix.arch }}-cpus${{ matrix.cpus }}
+          path: results
+
+      - name: Tables
+        if: always()
+        run: python3 scripts/bench/exp/analyze_hash.py results || true
+
+  report:
+    needs: [build, host]
+    if: always() && needs.build.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: hash-*
+          path: results
+          merge-multiple: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+
+      - name: Report
+        # in the log as well, as the step summary is not available through the API
+        shell: bash
+        run: |
+          {
+            echo '### Builds'
+            echo '```'
+            grep -H . dist/sha-*.txt
+            echo '```'
+            python3 scripts/bench/exp/analyze_hash.py results
+          } | tee -a "$GITHUB_STEP_SUMMARY"

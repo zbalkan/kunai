@@ -28,7 +28,8 @@ if [[ "$(id -u)" -ne 0 ]]; then
     exit 1
 fi
 
-readonly KUNAI_CPUS=2
+# CPUs given to kunai, the last ones; the load gets the others
+readonly KUNAI_CPUS=${KUNAI_CPUS:-2}
 
 fill_plan() {
     local dist=$1 template=$2 plan=$3 scenario=$4

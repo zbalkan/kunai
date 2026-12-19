@@ -241,6 +241,14 @@ struct RunResult {
     names_checked: u64,
     names_wrong: u64,
     wrong_examples: Vec<String>,
+    /// hashes in the output once kunai has exited: mmap_exec events of the
+    /// `burst` files, those whose sha256 is not that of the file, those with
+    /// an error, and execve events of the load whose executable has an error
+    burst_hashed: u64,
+    burst_hash_wrong: u64,
+    burst_hash_errors: u64,
+    exec_hash_errors: u64,
+    hash_error_examples: Vec<String>,
 }
 
 fn main() {
@@ -728,6 +736,82 @@ fn final_output(r: &mut RunResult) {
     }
     r.final_events_total = t.total;
     r.final_lost = t.lost;
+    check_hashes(r);
+}
+
+/// Checks the hashes kunai reported for the files of the `burst` workload,
+/// against those of their content, and for the load's executables.
+fn check_hashes(r: &mut RunResult) {
+    let Ok(f) = fs::File::open(OUT_FILE) else {
+        return;
+    };
+    let note = |r: &mut RunResult, e: String| {
+        if r.hash_error_examples.len() < 5 && !r.hash_error_examples.contains(&e) {
+            r.hash_error_examples.push(e);
+        }
+    };
+    for line in BufReader::new(f).lines().map_while(Result::ok) {
+        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let name = v["info"]["event"]["name"].as_str().unwrap_or("");
+        let file = match name {
+            "mmap_exec" => &v["data"]["mapped"],
+            "execve"
+                if v["info"]["task"]["creds"]["effective"]["uid"].as_u64()
+                    == Some(LOAD_UID as u64) =>
+            {
+                &v["data"]["exe"]
+            }
+            _ => continue,
+        };
+        let path = file["path"].as_str().unwrap_or("");
+        let error = file["error"].as_str();
+        if name == "execve" {
+            if let Some(e) = error {
+                r.exec_hash_errors += 1;
+                note(r, format!("execve {path}: {e}"));
+            }
+            continue;
+        }
+        let Some(i) = path
+            .strip_prefix(BURST_DIR)
+            .and_then(|p| p.strip_prefix("/lib"))
+            .and_then(|p| p.strip_suffix(".so"))
+            .and_then(|p| p.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        r.burst_hashed += 1;
+        if let Some(e) = error {
+            r.burst_hash_errors += 1;
+            note(r, format!("mmap_exec {path}: {e}"));
+        } else if file["sha256"].as_str() != Some(burst_sha256(i).as_str()) {
+            r.burst_hash_wrong += 1;
+            note(r, format!("mmap_exec {path}: wrong sha256"));
+        }
+    }
+}
+
+/// sha256 of [BURST_DIR] file `i`, from the content [burst_fixtures] gives it
+fn burst_sha256(i: u32) -> String {
+    use sha2::{Digest, Sha256};
+    static CACHE: Mutex<BTreeMap<u32, String>> = Mutex::new(BTreeMap::new());
+    let mut cache = CACHE.lock().unwrap();
+    cache
+        .entry(i)
+        .or_insert_with(|| hex::encode(Sha256::digest(burst_content(i))))
+        .clone()
+}
+
+fn burst_content(i: u32) -> Vec<u8> {
+    let mut buf = vec![0u8; BURST_FILE_SIZE];
+    let mut x = u64::from(i) ^ 0x6b75_6e61_6900_0000;
+    for chunk in buf.chunks_mut(8) {
+        x = splitmix64(x);
+        chunk.copy_from_slice(&x.to_le_bytes()[..chunk.len()]);
+    }
+    buf
 }
 
 /// Value of `key=` in a log line, up to the next space.
@@ -1146,18 +1230,12 @@ fn workload_fixtures(exe: &Path, workloads: &[String]) -> anyhow::Result<()> {
 fn burst_fixtures(n: u32) -> anyhow::Result<()> {
     fs::create_dir_all(BURST_DIR)?;
     fs::set_permissions(BURST_DIR, fs::Permissions::from_mode(0o755))?;
-    let mut buf = vec![0u8; BURST_FILE_SIZE];
     for i in 0..n {
         let path = burst_path(i);
         if fs::metadata(&path).is_ok_and(|m| m.len() == BURST_FILE_SIZE as u64) {
             continue;
         }
-        let mut x = u64::from(i) ^ 0x6b75_6e61_6900_0000;
-        for chunk in buf.chunks_mut(8) {
-            x = splitmix64(x);
-            chunk.copy_from_slice(&x.to_le_bytes()[..chunk.len()]);
-        }
-        fs::write(&path, &buf)?;
+        fs::write(&path, burst_content(i))?;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
     }
     Ok(())
