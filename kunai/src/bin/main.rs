@@ -2751,6 +2751,8 @@ struct EventPipe {
     bytes: usize,
     peak_bytes: usize,
     peak_events: usize,
+    // the consumer queue was full at least once
+    backlogged: bool,
 }
 
 impl EventPipe {
@@ -3097,6 +3099,7 @@ impl EventProducer {
                 break;
             }
             let queue_full = self.send_events_older_than(read_start.saturating_sub(hold_ns))?;
+            self.pipe.backlogged |= queue_full;
 
             let timeout_ms = if queue_full {
                 // keep reading the perf buffers while the consumer catches up
@@ -3118,10 +3121,12 @@ impl EventProducer {
             signals::unblock_shutdown_signals()?;
         }
         self.send_all_events()?;
-        info!(
-            "reader pipe peak: events={} bytes={}",
-            self.pipe.peak_events, self.pipe.peak_bytes
-        );
+        if self.pipe.backlogged {
+            warn!(
+                "reader pipe peak: events={} bytes={}, held while the consumer was behind",
+                self.pipe.peak_events, self.pipe.peak_bytes
+            );
+        }
 
         if self.reload && !has_signal {
             return Ok(ProducerExit::Reload);
