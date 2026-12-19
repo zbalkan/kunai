@@ -38,7 +38,7 @@ jobs:
   attribution:
     name: Rule attribution ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 90
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -146,7 +146,7 @@ jobs:
             scripts/bench/rules/plan-live.json conf-plan.json configs
           # R1N: R1's events and settings, with only the canary rule, so that
           # R1N - R0 is the event configuration and R1 - R1N the rules
-          sudo python3 - configs/r1.yaml configs/r1n.yaml conf-plan.json scripts/bench/tasks/canary.kun <<'EOF'
+          sudo python3 - configs/r1.yaml "$PWD/configs/r1n.yaml" conf-plan.json "$PWD/scripts/bench/tasks/canary.kun" <<'EOF'
           import json, sys, yaml
           src, dst, plan, canary = sys.argv[1:]
           c = yaml.safe_load(open(src))
@@ -217,6 +217,10 @@ jobs:
             fi
           } | tee -a "$GITHUB_STEP_SUMMARY" report.md
 
+      - name: Compress perf scripts
+        if: always()
+        run: find out -name '*.script' -exec gzip -f {} + || true
+
       - name: Upload results
         if: always()
         uses: actions/upload-artifact@v4
@@ -231,5 +235,6 @@ jobs:
             out/**/bench.txt
             out/**/self-*.txt
             out/live/run-*/bench-*.jsonl
+            out/**/*.script.gz
           if-no-files-found: warn
           retention-days: 30

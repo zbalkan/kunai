@@ -8,8 +8,9 @@ PERF_SCRIPT_TXT  output of `perf script -F comm,ip,sym` on a recording made
 COMM             keep only samples of this thread name (kunai-consumer for
                  a live run); all samples otherwise
 
-A sample is in the engine when a frame of gene's Engine::scan is on its
-stack. Samples in the engine are classified by their innermost frame; when
+A sample is in the rule engine when a frame of gene or of the regex crates
+is on its stack: with LTO, Engine::scan itself is inlined into kunai's
+consumer, but gene's matcher and condition functions stay out of line. Samples in the engine are classified by their innermost frame; when
 it belongs to no known library the first known frame towards the root
 decides, so that a regex helper inlined into an unnamed frame still counts
 as regex. Frame pointers break in code built without them (musl's libc and
@@ -29,7 +30,8 @@ CATEGORIES = [
     ("memory copy/compare", re.compile(r"\bmem(cpy|move|cmp|set)\b|bcmp")),
     ("rule logic", re.compile(r"gene::")),
 ]
-SCAN = re.compile(r"gene::engine::Engine::scan")
+SCAN = re.compile(r"gene::|regex_automata::|regex::")
+JSON = re.compile(r"serde_json")
 TOP = 20
 
 
@@ -38,6 +40,19 @@ def classify(frames: list[str]) -> str:
         for name, rx in CATEGORIES:
             if rx.search(f):
                 return name
+    return "other"
+
+
+def classify_whole(frames: list[str]) -> str:
+    """Where a sample of the whole thread goes, by the outermost known part."""
+    if any(SCAN.search(f) for f in frames):
+        return "rule engine"
+    if any(JSON.search(f) for f in frames):
+        return "JSON"
+    if frames and frames[0].startswith(("entry_SYSCALL", "__x64_sys", "__arm64_sys")) or any(
+        re.search(r"entry_SYSCALL|el0_svc|do_syscall", f) for f in frames
+    ):
+        return "kernel (syscalls)"
     return "other"
 
 
@@ -64,26 +79,33 @@ def main() -> int:
         return 2
     want = sys.argv[2] if len(sys.argv) == 3 else None
     total = in_scan = 0
+    whole: Counter[str] = Counter()
     cats: Counter[str] = Counter()
     leaves: Counter[str] = Counter()
     for comm, frames in samples(sys.argv[1]):
         if want and not comm.startswith(want[:15]):
             continue
         total += 1
+        whole[classify_whole(frames)] += 1
         if not any(SCAN.search(f) for f in frames):
             continue
         in_scan += 1
         cats[classify(frames)] += 1
         leaf = re.sub(r"\+0x[0-9a-f]+.*$", "", frames[0]) if frames else "?"
         leaves[leaf[:110]] += 1
-    print(f"{total} samples{' of ' + want if want else ''}; {in_scan} ({in_scan / max(total, 1):.1%}) under Engine::scan.")
+    print(f"{total} samples{' of ' + want if want else ''}; {in_scan} ({in_scan / max(total, 1):.1%}) in the rule engine.")
     print()
-    print("| Inside Engine::scan | Samples | Share of scan | Share of all |")
+    print("| Whole thread | Samples | Share |")
+    print("|---|---:|---:|")
+    for name, n in whole.most_common():
+        print(f"| {name} | {n} | {n / max(total, 1):.1%} |")
+    print()
+    print("| Inside the rule engine | Samples | Share of scan | Share of all |")
     print("|---|---:|---:|---:|")
     for name, n in cats.most_common():
         print(f"| {name} | {n} | {n / max(in_scan, 1):.1%} | {n / max(total, 1):.1%} |")
     print()
-    print("| Innermost frame under Engine::scan | Samples | Share of scan |")
+    print("| Innermost frame in the rule engine | Samples | Share of scan |")
     print("|---|---:|---:|")
     for leaf, n in leaves.most_common(TOP):
         print(f"| `{leaf.replace('|', '/')}` | {n} | {n / max(in_scan, 1):.1%} |")
