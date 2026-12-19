@@ -1710,6 +1710,7 @@ dependencies = [
  "env_logger",
  "firo",
  "flate2",
+ "foldhash",
  "fs-walk 0.1.5",
  "gene",
  "gene_derive",

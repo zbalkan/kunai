@@ -1,5 +1,5 @@
+use kunai::util::hash::{HashMap, HashSet};
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
@@ -172,8 +172,8 @@ const RECHECK_GROUPS: u64 = 8;
 impl ProcessTable {
     pub(crate) fn with_capacity(cap: usize) -> Self {
         Self {
-            processes: Processes(HashMap::with_capacity(cap)),
-            tasks: HashMap::with_capacity(cap),
+            processes: Processes(HashMap::with_capacity_and_hasher(cap, Default::default())),
+            tasks: HashMap::with_capacity_and_hasher(cap, Default::default()),
             cap,
         }
     }
@@ -278,7 +278,8 @@ impl ProcessTable {
         now: u64,
         is_dead: impl Fn(&Task) -> bool,
     ) -> Vec<ProcKey> {
-        let mut newest: HashMap<i32, TaskKey> = HashMap::with_capacity(self.tasks.len());
+        let mut newest: HashMap<i32, TaskKey> =
+            HashMap::with_capacity_and_hasher(self.tasks.len(), Default::default());
         for (tk, t) in self.tasks.iter() {
             newest
                 .entry(t.pid)
@@ -371,11 +372,11 @@ impl ProcessTable {
                 // the process may first be seen from a non-leader thread
                 leader: pk.to_thread_leader_key(),
                 kthread: ti.is_kernel_thread(),
-                resolved: HashMap::new(),
+                resolved: HashMap::default(),
                 container,
                 real_parent_key: Some(parent_key),
-                children: HashSet::new(),
-                threads: HashSet::from([tk]),
+                children: HashSet::default(),
+                threads: HashSet::from_iter([tk]),
                 parent_task_info: Some(parent_task_info),
                 procfs: false,
                 reparented: false,
@@ -446,11 +447,11 @@ mod tests {
             pid,
             leader,
             kthread: false,
-            resolved: HashMap::new(),
+            resolved: HashMap::default(),
             container: None,
             real_parent_key: parent.map(pkey),
-            children: HashSet::new(),
-            threads: HashSet::from([leader]),
+            children: HashSet::default(),
+            threads: HashSet::from_iter([leader]),
             parent_task_info: None,
             procfs: false,
             reparented: false,
@@ -649,7 +650,7 @@ mod tests {
 
         t.track_task(&busy, seen);
         assert!(t.sweep_stale_tasks(seen, |_| true).is_empty());
-        assert_eq!(t.processes[&app].threads, HashSet::from([busy_key]));
+        assert_eq!(t.processes[&app].threads, HashSet::from_iter([busy_key]));
 
         assert!(t.sweep_stale_tasks(due - 1, |_| true).is_empty());
         assert_eq!(t.sweep_stale_tasks(due, |_| true), [app]);
@@ -746,7 +747,7 @@ mod tests {
 
         // the leader task is kept, startup container detection reads its cgroups
         assert!(t.tasks.contains_key(&TaskKey::from(&leader)));
-        assert_eq!(proc.threads, HashSet::from([TaskKey::from(&sibling)]));
+        assert_eq!(proc.threads, HashSet::from_iter([TaskKey::from(&sibling)]));
 
         // so the sibling exit ends the process
         t.processes.insert(app, proc);
@@ -773,7 +774,10 @@ mod tests {
 
         let p = &t.processes;
         assert_eq!(p[&app].leader, TaskKey::from(&thread(100, 100)));
-        assert_eq!(p[&app].threads, HashSet::from([TaskKey::from(&sibling)]));
+        assert_eq!(
+            p[&app].threads,
+            HashSet::from_iter([TaskKey::from(&sibling)])
+        );
         assert!(p[&init].children.contains(&app));
     }
 

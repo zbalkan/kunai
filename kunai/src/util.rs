@@ -19,6 +19,7 @@ pub mod account;
 pub mod bpf;
 pub mod elf;
 pub mod eventfd;
+pub mod hash;
 pub mod memory;
 pub mod namespace;
 pub mod poll;

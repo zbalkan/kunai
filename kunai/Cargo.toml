@@ -34,6 +34,7 @@ communityid = { workspace = true, features = ["serde"] }
 env_logger = { workspace = true }
 firo = { workspace = true }
 flate2 = { workspace = true }
+foldhash = { workspace = true }
 fs-walk = { workspace = true }
 hex = { workspace = true }
 huby = { workspace = true, features = ["serde"] }

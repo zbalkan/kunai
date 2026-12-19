@@ -55,9 +55,10 @@ use lru_st::collections::LruHashSet;
 use pure_magic::MagicDb;
 use serde::{Deserialize, Serialize};
 
+use kunai::util::hash::{HashMap, HashSet};
 use std::borrow::Cow;
 use std::cmp::max;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 
 use std::ffi::OsStr;
 use std::fs::{self, DirBuilder, File};
@@ -1292,7 +1293,7 @@ impl EventConsumer<'_> {
                 config,
                 json_buf: Vec::new(),
                 engine: Engine::new(),
-                iocs: HashMap::new(),
+                iocs: HashMap::default(),
                 caches: Caches::with_max_entries(10000),
                 killed_tasks: LruHashSet::with_max_entries(512),
                 output,
@@ -1668,7 +1669,7 @@ impl EventConsumer<'_> {
             Self::user_ns_from_procfs(p).and_then(|ns| self.sink.caches.cache_user_ns(&ns));
 
         let leader = TaskKey::try_from(p)?;
-        let mut threads = HashSet::new();
+        let mut threads = HashSet::default();
 
         // all threads must be registered, otherwise a leader exiting before
         // its siblings emit any event would leave the process seen as dead
@@ -1721,10 +1722,10 @@ impl EventConsumer<'_> {
             pid: p.pid,
             leader,
             kthread: stat.flags & PF_KTHREAD == PF_KTHREAD,
-            resolved: HashMap::new(),
+            resolved: HashMap::default(),
             container: None,
             real_parent_key: parent_key,
-            children: HashSet::new(),
+            children: HashSet::default(),
             threads,
             parent_task_info: None,
             procfs: true,
@@ -1946,7 +1947,8 @@ impl EventConsumer<'_> {
     // have all descendents exited. They are not useful anymore because they are not needed
     // to reconstruct ancestors.
     fn find_shadow_procs(&self) -> HashSet<ProcKey> {
-        let mut no_running_desc = HashSet::with_capacity(self.table.processes.len());
+        let mut no_running_desc =
+            HashSet::with_capacity_and_hasher(self.table.processes.len(), Default::default());
 
         for pk in self
             .table
@@ -4447,7 +4449,7 @@ mod tests {
                 config: Config::default(),
                 json_buf: Vec::new(),
                 engine: Engine::new(),
-                iocs: HashMap::new(),
+                iocs: HashMap::default(),
                 caches: Caches::with_max_entries(16),
                 killed_tasks: LruHashSet::with_max_entries(16),
                 output: Output::Memory(Vec::new()),
