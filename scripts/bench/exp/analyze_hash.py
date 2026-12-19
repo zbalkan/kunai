@@ -8,6 +8,9 @@ names the CPU allotment (cpus2, cpus3). Per machine, allotment, workload
 and build, prints the median over repetitions, and the range, of:
   lost%     final_lost / (final_events_total + final_lost), from the whole
             output once kunai has exited (not the drain window)
+  miss%     (reported lost + events neither written nor reported) / events
+            the load made (7 per spawn + burst files); catches loss the
+            kernel never reported because no later event carried it
   cons      consumer thread CPU per written event, µs
   hash      hash worker threads' CPU per written event, µs
   total     all kunai threads' CPU per written event, µs
@@ -44,8 +47,13 @@ def derive(r):
     samples = max(sum(w.values()), 1)
     blocked = sum(v for k, v in w.items() if "futex" in k)
     lost = r.get("final_lost") or r["lost"]
+    # events the load made (7 per spawn, one per burst file) that kunai
+    # neither wrote nor reported lost; background events make it negative
+    expected = r["spawned"] * 7 + r.get("burst_files", 0)
+    missing = max(expected - ev - lost, 0)
     return {
         "lost%": 100 * lost / max(ev + lost, 1),
+        "miss%": 100 * (lost + missing) / max(expected, 1),
         "cons": cpu.get("kunai-consumer", 0) / 1e3 / ev,
         "hash": cpu.get("kunai-hasher", 0) / 1e3 / ev,
         "total": sum(cpu.values()) / 1e3 / ev,
@@ -73,7 +81,7 @@ def main():
     cells = defaultdict(list)
     for r in rs:
         cells[(r["where"], r["workload"], r["build"])].append(r)
-    cols = ["lost%", "cons", "hash", "total", "cons%", "blk%", "p50", "p99", "max",
+    cols = ["lost%", "miss%", "cons", "hash", "total", "cons%", "blk%", "p50", "p99", "max",
             "rssMB", "pipeMB"]
     print("### Medians (range) per cell\n")
     print("| machine/cpus | workload | build | n | " + " | ".join(cols)

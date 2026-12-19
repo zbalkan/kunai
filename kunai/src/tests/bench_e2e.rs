@@ -41,6 +41,7 @@ const LOAD_UID: u32 = 1000;
 const NAME_CHANGE_GRACE: Duration = Duration::from_millis(500);
 const OUT_FILE: &str = "/tmp/bench-kunai.json";
 const DRAIN_QUIET: Duration = Duration::from_millis(500);
+const DRAIN_TICK: Duration = Duration::from_millis(20);
 const DRAIN_CAP: Duration = Duration::from_secs(30);
 const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 const ERR_FILE: &str = "/tmp/bench-kunai.log";
@@ -975,14 +976,28 @@ fn measure(plan: &Plan, exe: &Path, pid: u32, r: &mut RunResult) -> anyhow::Resu
         bail!("load failed: {load_out}");
     }
 
-    // drained once the output stops growing for a while; other processes
-    // of the machine keep it from ever stopping completely, hence the cap
+    // drained once the output stops growing and kunai's consumer and hash
+    // workers stop working for a while: a consumer hashing a burst writes
+    // nothing for seconds. Other processes of the machine keep the output
+    // from ever stopping completely, hence the cap.
+    let busy_ns = |pid| -> u64 {
+        thread_cpu_ns(pid)
+            .iter()
+            .filter(|(k, _)| matches!(k.as_str(), "kunai-consumer" | "kunai-hasher"))
+            .map(|(_, v)| v)
+            .sum()
+    };
     let drain_start = Instant::now();
     let mut last = (fs::metadata(OUT_FILE)?.len(), Instant::now());
+    let mut cpu = busy_ns(pid);
     while last.1.elapsed() < DRAIN_QUIET && drain_start.elapsed() < DRAIN_CAP {
-        thread::sleep(Duration::from_millis(20));
+        thread::sleep(DRAIN_TICK);
         let len = fs::metadata(OUT_FILE)?.len();
-        if len != last.0 {
+        let now_cpu = busy_ns(pid);
+        // busy for more than a tenth of the tick: still catching up
+        let working = now_cpu.saturating_sub(cpu) > DRAIN_TICK.as_nanos() as u64 / 10;
+        cpu = now_cpu;
+        if len != last.0 || working {
             last = (len, Instant::now());
         }
     }
