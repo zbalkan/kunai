@@ -21,7 +21,7 @@ env:
   CARGO_TERM_COLOR: always
   COMBINED_SHA: e8c2ef022fa59cd004225eabd91d719ea7e91b49
   ASYNC_SHA: da1ddcdb51d11ee9c450b691938a15f0bfebb9c3
-  ELASTIC_SHA: 9ebf01efddc4f4f320d536b8111a05abb0ed36f1
+  ELASTIC_SHA: fd3af50243202dd442edf726491e3062fcc3c83f
 
 jobs:
   build:
