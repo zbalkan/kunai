@@ -112,7 +112,17 @@ pub struct Config {
         deserialize_with = "deserialize_opt_duration"
     )]
     pub account_tables_refresh: Option<Duration>,
+    /// MiB of events the reader keeps in memory while the consumer is behind,
+    /// rather than leaving them to the kernel buffers, which drop events once
+    /// full. Zero keeps none: the reader waits for the consumer. Unset means
+    /// [DEFAULT_MAX_READER_BUFFER_MIB].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_reader_buffer_mib: Option<u64>,
 }
+
+/// Holds a stall of a few seconds at tens of thousands of events per
+/// second, see [Config::max_reader_buffer_mib].
+pub const DEFAULT_MAX_READER_BUFFER_MIB: u64 = 64;
 
 /// Matches the time events already wait in the reader to be put in order,
 /// so that reused tables are no older than the events they describe.
@@ -158,6 +168,7 @@ impl Default for Config {
             },
             events,
             account_tables_refresh: None,
+            max_reader_buffer_mib: None,
         }
     }
 }
@@ -206,6 +217,14 @@ impl Config {
     pub fn account_tables_refresh(&self) -> Duration {
         self.account_tables_refresh
             .unwrap_or(DEFAULT_ACCOUNT_TABLES_REFRESH)
+    }
+
+    /// Bytes of events the reader may keep, see [Config::max_reader_buffer_mib].
+    pub fn max_reader_buffer_bytes(&self) -> usize {
+        let mib = self
+            .max_reader_buffer_mib
+            .unwrap_or(DEFAULT_MAX_READER_BUFFER_MIB);
+        usize::try_from(mib.saturating_mul(1 << 20)).unwrap_or(usize::MAX)
     }
 
     pub fn harden(mut self, value: bool) -> Self {
@@ -307,6 +326,27 @@ mod test {
         };
 
         println!("{}", serde_yaml::to_string(&config).unwrap());
+    }
+
+    #[test]
+    fn max_reader_buffer_defaults_and_parses() {
+        let default = Config::default();
+        assert_eq!(default.max_reader_buffer_bytes(), 64 << 20);
+        // unset stays out of the file, so existing configs keep their hash
+        let yaml = serde_yaml::to_string(&default).unwrap();
+        assert!(!yaml.contains("max_reader_buffer_mib"));
+
+        let set: Config =
+            serde_yaml::from_str(&format!("{yaml}max_reader_buffer_mib: 256\n")).unwrap();
+        assert_eq!(set.max_reader_buffer_bytes(), 256 << 20);
+        let off: Config =
+            serde_yaml::from_str(&format!("{yaml}max_reader_buffer_mib: 0\n")).unwrap();
+        assert_eq!(off.max_reader_buffer_bytes(), 0);
+        let huge = Config {
+            max_reader_buffer_mib: Some(u64::MAX),
+            ..Default::default()
+        };
+        assert_eq!(huge.max_reader_buffer_bytes(), usize::MAX);
     }
 
     #[test]

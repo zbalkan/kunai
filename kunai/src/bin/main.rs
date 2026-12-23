@@ -2693,12 +2693,6 @@ const MAX_HASH_WORKERS: usize = 4;
 #[cfg(debug_assertions)]
 const ORDER_CHECK_HISTORY: usize = 30_000;
 
-/// Bytes of events the reader keeps while the consumer queue is full,
-/// rather than leaving them in the perf buffers, which drop events once full.
-/// Past it, the reader waits for the consumer as it used to. One read pass
-/// can go over it, by at most the perf buffers' size.
-const PIPE_MAX_BYTES: usize = 64 << 20;
-
 /// How often the reader retries sending while the consumer queue is full.
 const BACKPRESSURE_RETRY_MS: c_int = 2;
 
@@ -2753,9 +2747,20 @@ struct EventPipe {
     peak_events: usize,
     // the consumer queue was full at least once
     backlogged: bool,
+    // bytes of events kept while the consumer queue is full; past them,
+    // sending waits for the consumer. One read pass can go over them, by at
+    // most the perf buffers' size. See Config::max_reader_buffer_mib.
+    max_bytes: usize,
 }
 
 impl EventPipe {
+    fn with_max_bytes(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            ..Default::default()
+        }
+    }
+
     fn grow(&mut self, size: usize) {
         self.bytes += size;
         self.peak_bytes = self.peak_bytes.max(self.bytes);
@@ -2798,7 +2803,7 @@ impl EventPipe {
     }
 
     fn is_full(&self) -> bool {
-        self.bytes > PIPE_MAX_BYTES
+        self.bytes > self.max_bytes
     }
 
     /// Pops the oldest event, with its key, if its timestamp is below `watermark`.
@@ -2882,9 +2887,10 @@ impl EventProducer {
             .collect::<Result<Vec<_>, _>>()
             .context("cannot open perf event buffer")?;
 
+        let pipe_max_bytes = config.max_reader_buffer_bytes();
         Ok(EventProducer {
             config,
-            pipe: EventPipe::default(),
+            pipe: EventPipe::with_max_bytes(pipe_max_bytes),
             batch: 0,
             sender,
             filter,
@@ -5083,9 +5089,20 @@ mod tests {
     }
 
     #[test]
+    fn pipe_without_budget_waits_for_the_consumer() {
+        // a zero budget is full with a single event: the reader then blocks
+        // on the consumer as it did before the pipe kept events
+        let mut pipe = EventPipe::with_max_bytes(0);
+        assert!(!pipe.is_full());
+        pipe.push_urgent(event_at(1));
+        assert!(pipe.is_full());
+    }
+
+    #[test]
     fn pipe_is_full_past_its_byte_budget() {
-        let mut pipe = EventPipe::default();
-        let n = PIPE_MAX_BYTES / event_size(&event_at(0)) + 1;
+        let max = 64 << 10;
+        let mut pipe = EventPipe::with_max_bytes(max);
+        let n = max / event_size(&event_at(0)) + 1;
         for ts in 0..n as u64 {
             assert!(!pipe.is_full());
             pipe.push(event_at(ts));
