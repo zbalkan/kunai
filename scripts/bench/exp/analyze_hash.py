@@ -36,6 +36,8 @@ def runs(results):
             if line.startswith("BENCH "):
                 r = json.loads(line[len("BENCH "):])
                 r["where"] = f"{f.stem[len('bench-'):]}/{f.parent.name}"
+                if r.get("config") not in (None, "", "default"):
+                    r["build"] = f"{r['build']}+{r['config']}"
                 yield r
 
 

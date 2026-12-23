@@ -4,7 +4,6 @@
     "host"
   ],
   "workloads": [
-    "burst:700",
     "burst:1500",
     "burst:3000"
   ],
@@ -18,5 +17,15 @@
   "load_cpus": [],
   "ready_timeout_s": 300,
   "churn_spawns": 50,
-  "shuffle_seed": 20261219
+  "shuffle_seed": 20261219,
+  "configs": [
+    {
+      "label": "default",
+      "path": null
+    },
+    {
+      "label": "buf256",
+      "path": "/tmp/bench-config-buf256.yaml"
+    }
+  ]
 }

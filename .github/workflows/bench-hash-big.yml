@@ -1,4 +1,6 @@
 # Oversized bursts for fix/reader-elastic-buffer: bursts of 1,500 and 3,000
+# (second run: harness drains until kunai is idle, and elastic also runs
+# with max_reader_buffer_mib: 256)
 # cold 1 MiB files during a 20 s load (burst at 10 s), so that the consumer
 # stall outlasts what the reader's 64 MiB pipe can hold, and the fallback to
 # waiting for the consumer is exercised. 700 files is the control. Kunai on
@@ -18,7 +20,7 @@ env:
   CARGO_TERM_COLOR: always
   COMBINED_SHA: e8c2ef022fa59cd004225eabd91d719ea7e91b49
   ASYNC_SHA: da1ddcdb51d11ee9c450b691938a15f0bfebb9c3
-  ELASTIC_SHA: fd3af50243202dd442edf726491e3062fcc3c83f
+  ELASTIC_SHA: dc68f5a458f8659b8abbfbb14f0ced74b021af43
 
 jobs:
   build:
@@ -130,6 +132,10 @@ jobs:
       - name: Run the plan on the runner's kernel
         run: |
           chmod +x dist/*
+          # kunai's default configuration with a 256 MiB reader pipe; builds
+          # without the option ignore it, so it repeats their default runs
+          { dist/kunai-elastic config --dump; echo "max_reader_buffer_mib: 256"; } > /tmp/bench-config-buf256.yaml
+          grep -c max_reader_buffer_mib /tmp/bench-config-buf256.yaml
           sudo KUNAI_CPUS=${{ matrix.cpus }} scripts/bench/e2e/run_host.sh dist scripts/bench/exp/plan-hash-big.json results/cpus${{ matrix.cpus }}
 
       - name: Upload results
