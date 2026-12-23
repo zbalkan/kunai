@@ -1,0 +1,226 @@
+# G2 qualification: gene with one reverse DFA per field for the
+# end-anchored regex operands (zbalkan/gene-rs perf/field-regex-set) against
+# gene 0.9.0, both built into tmp/combined-v2. Fork-only, never merged
+# upstream. Natively on x86-64 and AArch64:
+#   replay  detections of both builds compared event by event, and scan
+#           time, on the reference trace, a 10k-exec trace and adversarial
+#           variants of its execve events (long near-miss exe paths and
+#           ancestor lists), rule sets R1 to R3, REPS repetitions
+#   live    consumer CPU per process under R0, R1N (R1's events, canary
+#           rule only) and R1, 1000 execs/s for 12 s, REPS repetitions,
+#           builds interleaved
+name: Bench G2 qualification
+
+on:
+  push:
+    branches: ["bench/rule-attribution"]
+    paths:
+      - ".github/workflows/bench-g2-qualify.yml"
+      - "scripts/bench/g2/**"
+  workflow_dispatch:
+
+concurrency:
+  group: bench-g2-qualify-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  COMBINED_REF: tmp/combined-v2
+  GENE_G2_REV: e717f0e96568b202d27532f563a3da39ba8e2d1c
+  # run whose T2 job recorded the reference trace
+  TRACE_RUN_ID: "50353266295"
+  REPS: "5"
+
+permissions:
+  contents: read
+  # to download the reference trace of another run
+  actions: read
+
+jobs:
+  qualify:
+    name: G2 qualification ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-26.04-arm
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Record environment
+        run: |
+          mkdir -p dist
+          {
+            echo "harness $(git rev-parse HEAD)"
+            echo "combined $(git rev-parse "origin/$COMBINED_REF")"
+            echo "gene g2 $GENE_G2_REV"
+            echo "kernel $(uname -r)"
+            echo "cpus $(nproc)"
+            lscpu | grep -E 'Model name|^CPU\(s\)|Thread|MHz' || true
+          } | tee dist/env.txt
+
+      - name: Install system tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools libbpf-dev clang lld python3-yaml openssh-client curl
+
+      - uses: cargo-bins/cargo-binstall@main
+
+      - name: Set up toolchains
+        run: |
+          cargo binstall -y bpf-linker
+          rustup toolchain install nightly-${{ matrix.arch }}-unknown-linux-gnu
+          rustup component add rust-src --toolchain nightly-${{ matrix.arch }}-unknown-linux-gnu
+          rustup target add ${{ matrix.arch }}-unknown-linux-musl
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: g2-qualify-${{ matrix.arch }}
+
+      - name: Build
+        shell: bash
+        run: |
+          set -euxo pipefail
+          target=${{ matrix.arch }}-unknown-linux-musl
+          cargo build --release --target "$target" -p kunai --bin bench-e2e
+          cp "target/$target/release/bench-e2e" dist/
+          git worktree add -q ../combined "origin/$COMBINED_REF"
+          cd ../combined
+          cargo build --release --target "$target" -p kunai --bin kunai
+          cp "target/$target/release/kunai" ../kunai/dist/kunai-base
+          # the same tree, gene from the G2 branch
+          {
+            echo
+            echo "[patch.crates-io]"
+            echo "gene = { git = \"https://github.com/zbalkan/gene-rs\", rev = \"$GENE_G2_REV\" }"
+            echo "gene_derive = { git = \"https://github.com/zbalkan/gene-rs\", rev = \"$GENE_G2_REV\" }"
+          } >>Cargo.toml
+          cargo build --release --target "$target" -p kunai --bin kunai
+          cp "target/$target/release/kunai" ../kunai/dist/kunai-g2
+          cargo tree --target "$target" -p kunai -i gene -e normal | head -3 | tee -a ../kunai/dist/env.txt
+          git checkout Cargo.toml Cargo.lock
+
+      - name: Fetch the rule sets
+        run: scripts/bench/tasks/fetch_rules.sh rules | tee dist/rules-commits.txt
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: trace-reference
+          path: trace-ref
+          run-id: ${{ env.TRACE_RUN_ID }}
+          github-token: ${{ github.token }}
+
+      - name: Record a 10k-exec trace
+        shell: bash
+        run: |
+          sudo HOST_EXECS=10000 NS_EXECS=2000 scripts/bench/tasks/record_trace.sh dist/kunai-base trace-big \
+            | tee trace-big.md
+          sudo chown -R "$(id -u):$(id -g)" trace-big
+
+      - name: Replay
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p traces
+          gunzip -c trace-ref/trace.json.gz >traces/ref.json
+          gunzip -c trace-big/trace.json.gz >traces/big.json
+          python3 scripts/bench/g2/gen_adversarial.py traces/big.json \
+            scripts/bench/g2bench/patterns.json traces | tee traces.md
+          # kunai reads system information when it starts, even to replay
+          sudo scripts/bench/g2/replay_g2.sh dist rules out/replay "$REPS" traces/*.json
+          sudo chown -R "$(id -u):$(id -g)" out
+
+      - name: Live R0, R1N and R1
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p live-dist configs
+          cp dist/bench-e2e dist/kunai-base dist/kunai-g2 live-dist/
+          sudo scripts/bench/tasks/make_configs.py dist/kunai-base rules \
+            scripts/bench/rules/plan-live.json conf-plan.json configs
+          # R1N: R1's events and settings, with only the canary rule
+          sudo python3 - configs/r1.yaml "$PWD/configs/r1n.yaml" conf-plan.json "$PWD/scripts/bench/tasks/canary.kun" <<'EOF'
+          import json, sys, yaml
+          src, dst, plan, canary = sys.argv[1:]
+          c = yaml.safe_load(open(src))
+          c["scanner"]["rules"] = [canary]
+          yaml.safe_dump(c, open(dst, "w"))
+          p = json.load(open(plan))
+          p["configs"].append({"label": "R1N", "path": dst})
+          p["configs"] = [x for x in p["configs"] if x["label"] in ("R0", "R1N", "R1")]
+          json.dump(p, open(plan, "w"), indent=1)
+          EOF
+          sudo scripts/bench/e2e/run_host.sh live-dist conf-plan.json out/live
+          sudo chown -R "$(id -u):$(id -g)" out
+
+      - name: Report
+        if: always()
+        shell: bash
+        run: |
+          set -uo pipefail
+          {
+            echo "## G2 qualification, ${{ matrix.arch }}"
+            echo '```'
+            cat dist/env.txt dist/rules-commits.txt
+            echo "reference trace from run $TRACE_RUN_ID"
+            echo '```'
+            cat trace-big.md traces.md
+            echo "### Replay: detections and scan errors, base vs g2"
+            cat out/replay/compare.md
+            echo "### Replay: scan time ($REPS runs, median and range)"
+            python3 scripts/bench/g2/summarize.py out/replay/bench.txt traces/*.json
+            f=$(ls out/live/bench-*.jsonl 2>/dev/null | head -1)
+            if [ -n "$f" ]; then
+              echo "### Live: consumer CPU per spawned process ($REPS runs, builds interleaved)"
+              python3 - "$f" <<'EOF'
+          import json, statistics, sys
+          from collections import defaultdict
+          runs = [json.loads(l[6:]) for l in open(sys.argv[1]) if l.startswith("BENCH ")]
+          g = defaultdict(list)
+          for r in runs:
+              g[(r["config"], r["build"])].append(r)
+          print("| config | build | runs | spawned | consumer µs/process, median (range) | reader µs/process | lost | errors |")
+          print("|---|---|---:|---|---:|---:|---:|---:|")
+          med = {}
+          for (c, b), rs in sorted(g.items()):
+              per = [r["cpu_ns"].get("kunai-consumer", 0) / r["spawned"] / 1e3 for r in rs if r["spawned"]]
+              rd = [r["cpu_ns"].get("kunai-reader", 0) / r["spawned"] / 1e3 for r in rs if r["spawned"]]
+              sp = [r["spawned"] for r in rs]
+              med[(c, b)] = statistics.median(per) if per else float("nan")
+              print(f"| {c} | {b} | {len(rs)} | {min(sp)}–{max(sp)} | {med[(c, b)]:.1f} ({min(per):.1f}–{max(per):.1f}) | "
+                    f"{statistics.median(rd):.1f} | {sum(r['lost'] for r in rs)} | {sum(1 for r in rs if r.get('error'))} |")
+          for c in sorted({c for c, _ in g}):
+              if (c, "base") in med and (c, "g2") in med:
+                  print(f"\n- {c}: g2/base consumer = {med[(c, 'g2')] / med[(c, 'base')]:.3f}")
+          if all(k in med for k in [("R1", "base"), ("R1", "g2"), ("R1N", "base"), ("R1N", "g2")]):
+              rb = med[("R1", "base")] - med[("R1N", "base")]
+              rg = med[("R1", "g2")] - med[("R1N", "g2")]
+              print(f"- rule cost R1 - R1N: base {rb:.1f} µs/process, g2 {rg:.1f} µs/process ({rg / rb:.3f})")
+          EOF
+            fi
+          } | tee -a "$GITHUB_STEP_SUMMARY" report.md
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: g2-qualify-${{ matrix.arch }}
+          path: |
+            report.md
+            dist/env.txt
+            dist/rules-commits.txt
+            out/replay/compare.md
+            out/replay/bench.txt
+            out/replay/*.log
+            out/live/bench-*.jsonl
+            out/live/console-*.log
+          if-no-files-found: warn
+          retention-days: 30
