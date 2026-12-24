@@ -1329,16 +1329,17 @@ dependencies = [
 [[package]]
 name = "gene"
 version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7f8a72225b2a6f015d7b60b2e49476fb9b9f369f7553f31959172814a5e9d625"
+source = "git+https://github.com/zbalkan/gene-rs?rev=e717f0e96568b202d27532f563a3da39ba8e2d1c#e717f0e96568b202d27532f563a3da39ba8e2d1c"
 dependencies = [
  "gene_derive",
- "gene_encoding",
+ "gene_encoding 0.1.0",
  "hashbrown 0.17.1",
  "lazy_static",
  "pest",
  "pest_derive",
  "regex",
+ "regex-automata",
+ "regex-syntax",
  "serde",
  "serde_yaml",
  "thiserror 1.0.69",
@@ -1348,13 +1349,17 @@ dependencies = [
 [[package]]
 name = "gene_derive"
 version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8635e3c5147423c0402892f2bdfc30c18b51c2051b58a711322c4e783ef730ab"
+source = "git+https://github.com/zbalkan/gene-rs?rev=e717f0e96568b202d27532f563a3da39ba8e2d1c#e717f0e96568b202d27532f563a3da39ba8e2d1c"
 dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
 ]
+
+[[package]]
+name = "gene_encoding"
+version = "0.1.0"
+source = "git+https://github.com/zbalkan/gene-rs?rev=e717f0e96568b202d27532f563a3da39ba8e2d1c#e717f0e96568b202d27532f563a3da39ba8e2d1c"
 
 [[package]]
 name = "gene_encoding"
@@ -1747,7 +1752,7 @@ dependencies = [
  "aya-ebpf",
  "base64ct",
  "bindgen",
- "gene_encoding",
+ "gene_encoding 0.1.1",
  "kunai-macros",
  "paste",
  "serde",

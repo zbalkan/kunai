@@ -79,3 +79,10 @@ codegen-units = 1
 [profile.release.package.kunai-ebpf]
 debug = 2
 codegen-units = 1
+
+# fork-only: gene 0.9.0 with one reverse DFA per field for end-anchored
+# regex operands (zbalkan/gene-rs perf/field-regex-set), qualified in
+# zbalkan/kunai run 51465454597; upstream proposal: perf/field-regex-dfa
+[patch.crates-io]
+gene = { git = "https://github.com/zbalkan/gene-rs", rev = "e717f0e96568b202d27532f563a3da39ba8e2d1c" }
+gene_derive = { git = "https://github.com/zbalkan/gene-rs", rev = "e717f0e96568b202d27532f563a3da39ba8e2d1c" }
