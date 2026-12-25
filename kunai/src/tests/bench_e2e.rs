@@ -47,6 +47,11 @@ const DRAIN_CAP: Duration = Duration::from_secs(60);
 /// events of other processes of the machine never stop
 const DRAIN_NOISE_BYTES: u64 = 16 << 10;
 const STOP_TIMEOUT: Duration = Duration::from_secs(60);
+/// how long kunai's main thread must be idle before a load starts: it
+/// attaches probes one by one, and events of the first ones come before the
+/// last ones are attached
+const SETTLE_QUIET: Duration = Duration::from_secs(1);
+const SETTLE_CAP: Duration = Duration::from_secs(60);
 /// how often kunai's memory is read during a run
 const MEM_TICK: Duration = Duration::from_millis(200);
 /// longest memory and CPU time series kept for a run
@@ -227,12 +232,15 @@ struct RunResult {
     after: Option<String>,
     error: Option<String>,
     ready_ms: u64,
+    /// from readiness until kunai's main thread was done starting
+    settle_ms: u64,
     spawned: u64,
     /// file operations of the `files` workload
     ops: u64,
     /// output once kunai has exited, which includes what it wrote after the
     /// drain window: total events and highest reported loss
     final_events_total: u64,
+    final_events: BTreeMap<String, u64>,
     final_lost: u64,
     /// kunai's own counters in its last loss log line, which the reader logs
     /// when the kernel reports lost samples: samples read and lost
@@ -902,6 +910,31 @@ fn wait_ready(exe: &Path, timeout: Duration) -> anyhow::Result<Duration> {
     bail!("kunai produced no event within {timeout:?}, see {ERR_FILE}")
 }
 
+/// Waits until the main thread of `pid` has been idle for [SETTLE_QUIET].
+fn wait_settled(pid: u32) -> anyhow::Result<Duration> {
+    let cpu_ns = || -> u64 {
+        fs::read_to_string(format!("/proc/{pid}/task/{pid}/schedstat"))
+            .ok()
+            .and_then(|s| s.split_whitespace().next()?.parse().ok())
+            .unwrap_or(0)
+    };
+    let start = Instant::now();
+    let (mut last_busy, mut cpu) = (start, cpu_ns());
+    while last_busy.elapsed() < SETTLE_QUIET {
+        if start.elapsed() > SETTLE_CAP {
+            bail!("kunai still starting after {SETTLE_CAP:?}");
+        }
+        thread::sleep(DRAIN_TICK);
+        let now = cpu_ns();
+        // attaching waits on the kernel between bursts of work
+        if now.saturating_sub(cpu) > DRAIN_TICK.as_nanos() as u64 / 100 {
+            last_busy = Instant::now();
+        }
+        cpu = now;
+    }
+    Ok(last_busy - start)
+}
+
 /// Stops kunai with SIGINT, killing it after [STOP_TIMEOUT]; true if it
 /// exited by itself.
 fn stop_kunai(child: &mut Child) -> bool {
@@ -934,6 +967,7 @@ fn final_output(r: &mut RunResult) {
         }
     }
     r.final_events_total = t.total;
+    r.final_events = t.events;
     r.final_lost = t.lost;
     r.final_load_execve = t.load_events.len() as u64;
     r.final_detections = t.detections;
@@ -1084,7 +1118,13 @@ fn run_one(
     r.kunai_vm_hwm_kb = Memory::read(pid).hwm;
     sentinels();
     let stopping = Instant::now();
-    r.stopped_cleanly = stop_kunai(&mut kunai);
+    if r.drain_capped {
+        // it would need minutes to write what is left
+        let _ = kunai.kill();
+        let _ = kunai.wait();
+    } else {
+        r.stopped_cleanly = stop_kunai(&mut kunai);
+    }
     r.stop_ms = stopping.elapsed().as_millis() as u64;
     final_output(r);
     let log = fs::read_to_string(ERR_FILE).unwrap_or_default();
@@ -1099,6 +1139,8 @@ fn run_one(
 
 fn measure(plan: &Plan, exe: &Path, pid: u32, r: &mut RunResult) -> anyhow::Result<()> {
     r.ready_ms = wait_ready(exe, Duration::from_secs(plan.ready_timeout_s))?.as_millis() as u64;
+
+    r.settle_ms = wait_settled(pid)?.as_millis() as u64;
 
     let stop_tail = Arc::new(AtomicBool::new(false));
     let tailer = spawn_tailer(Arc::clone(&stop_tail));

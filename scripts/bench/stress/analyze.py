@@ -25,6 +25,10 @@ with their range where it exceeds 5%. Definitions, per run:
   pipe     peak bytes held by the reader, MiB (builds that have a pipe limit)
   out      output written, MB/s of load + drain time
 
+A run that was still behind 60 s after the load is stopped; `drain` then reads
+60 and miss% counts what it had not written. The load starts only once kunai's
+main thread is idle, that is, once every probe is attached.
+
 A rate is lossless if miss% <= 0.1 and nothing was reported lost in every
 repetition, and sustained if kunai also needed no more than 0.5 s to drain:
 a build that queues can take more than it processes for a short while.
@@ -59,7 +63,7 @@ def derive(r):
     gen = n * (7 if wl.startswith(("burst", "spawn")) else 4) + connects + burst
     seen = min(r["final_load_execve"], n)
     if connects:
-        seen += min(r["events"].get("connect", 0), connects)
+        seen += min(r["final_events"].get("connect", 0), connects)
     made = n + connects
     # burst files are printed only without rules
     if burst and r["config"] == "R0":
@@ -67,6 +71,9 @@ def derive(r):
     lost = max(r["kunai_lost"], r["final_lost"])
     total = r["kunai_read"] + r["kunai_lost"]
     kept = max(gen - lost, 1)
+    if r["drain_capped"]:
+        # killed while still behind: only the output tells what it got through
+        kept = max(gen * seen / max(made, 1), 1)
     span = secs + r["drain_ms"] / 1000
     cpu, load_cpu = r["cpu_ns_drained"], r["cpu_ns"]
     per = lambda name: cpu.get(name, 0) / 1e3 / kept
@@ -179,14 +186,14 @@ def main():
                 print(f"- {e}")
 
     print("\n### Memory\n")
-    print("| arch | config | build | runs | startup peak MiB | at load start | locked + pinned MiB |")
-    print("|---|---|---|---:|---:|---:|---:|")
+    print("| arch | config | build | runs | settle s | startup peak MiB | at load start | locked + pinned MiB |")
+    print("|---|---|---|---:|---:|---:|---:|---:|")
     mem = defaultdict(list)
     for r in runs:
         mem[(r["arch"], r["config"], r["build"])].append(r)
     for k in sorted(mem, key=lambda k: (k[:2], rank(k[2]))):
         col = lambda f: fmt([f(r) / 1024 for r in mem[k]])
-        print("| " + " | ".join(k) + f" | {len(mem[k])} | {col(lambda r: r['startup_hwm_kb'])} | "
+        print("| " + " | ".join(k) + f" | {len(mem[k])} | {fmt([r['settle_ms'] / 1000 for r in mem[k]])} | {col(lambda r: r['startup_hwm_kb'])} | "
               f"{col(lambda r: r['rss_start_kb'])} | {col(lambda r: r['vm_pin_kb'] + r['vm_lck_kb'])} |")
 
     long = [r for r in runs if r["load_ms"] >= 60_000]
