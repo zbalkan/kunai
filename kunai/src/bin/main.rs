@@ -57,7 +57,7 @@ use serde::{Deserialize, Serialize};
 
 use std::borrow::Cow;
 use std::cmp::max;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use std::ffi::OsStr;
 use std::fs::{self, DirBuilder, File};
@@ -71,7 +71,7 @@ use std::str::FromStr;
 
 use std::os::fd::AsRawFd;
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 
 use std::time::{self, Duration};
 use std::{process, thread, vec};
@@ -928,7 +928,8 @@ struct EventSink<'s> {
     killed_tasks: LruHashSet<uuid::Uuid>,
     output: Output,
     file_scanner: Option<Scanner<'s>>,
-    magic_db: MagicDb,
+    // shared with the hash workers, see Caches::start_hash_workers
+    magic_db: Arc<MagicDb>,
     // used to check if we must generate FileScan events
     scan_events_enabled: bool,
     // actions target live processes and files, so replay disables them
@@ -973,6 +974,25 @@ fn flush_pending(output: &mut Output, pending: &mut Option<time::Instant>) {
 }
 
 impl EventSink<'_> {
+    /// Starts hashing a file that an event coming later needs, see
+    /// [cache::Caches::prefetch_hashes_in_ns]. Failures are left to that event.
+    fn prefetch_hashes_in_ns(&mut self, ns: Option<Mnt>, p: &cache::Path) {
+        let Some(ns) = ns else {
+            return;
+        };
+        let (output, pending) = (&mut self.output, &mut self.pending_since);
+        let before_read = || flush_pending(output, pending);
+        if let Err(e) = self
+            .caches
+            .prefetch_hashes_in_ns(ns, p, &self.magic_db, before_read)
+        {
+            debug!(
+                "failed to prefetch hashes of {}: {e}",
+                p.as_path().display()
+            );
+        }
+    }
+
     fn get_hashes_in_ns(&mut self, ns: Option<Mnt>, p: &cache::Path) -> Arc<Hashes> {
         if let Some(ns) = ns {
             // reading a file can block for long, output must not wait on it
@@ -1357,7 +1377,9 @@ impl EventConsumer<'_> {
                 killed_tasks: LruHashSet::with_max_entries(512),
                 output,
                 file_scanner: None,
-                magic_db: magic_db::load().map_err(|e| anyhow!("failed to open magic-db: {e}"))?,
+                magic_db: Arc::new(
+                    magic_db::load().map_err(|e| anyhow!("failed to open magic-db: {e}"))?,
+                ),
                 scan_events_enabled,
                 actions_enabled: true,
                 flush_when_idle: false,
@@ -2195,7 +2217,7 @@ impl EventConsumer<'_> {
     fn handle_hash_event(&mut self, info: StdEventInfo, bpf_data: bpf_events::HashData) {
         let opt_mnt_ns = Self::task_mnt_ns(&info.bpf);
         self.sink
-            .get_hashes_in_ns(opt_mnt_ns, &cache::Path::from(&bpf_data.path));
+            .prefetch_hashes_in_ns(opt_mnt_ns, &cache::Path::from(&bpf_data.path));
     }
 
     fn build_task_additional_info(
@@ -2663,36 +2685,142 @@ const EVENT_HOLD: Duration = Duration::from_millis(100);
 
 const CONSUMER_QUEUE_SIZE: usize = 512;
 
+/// Threads hashing files for the consumer at most, fewer if fewer CPUs are
+/// available to kunai.
+const MAX_HASH_WORKERS: usize = 4;
+
 /// Number of past timestamps the consumer checks event order against.
 #[cfg(debug_assertions)]
 const ORDER_CHECK_HISTORY: usize = 30_000;
 
-/// Events waiting to be sent to the consumer, in timestamp order.
+/// How often the reader retries sending while the consumer queue is full.
+const BACKPRESSURE_RETRY_MS: c_int = 2;
+
+/// Heap bytes of an event, all of them boxed.
+fn event_size(e: &EbpfEvent) -> usize {
+    use std::mem::size_of_val;
+    match e {
+        EbpfEvent::Execve(b) => size_of_val(&**b),
+        EbpfEvent::Exit(b) => size_of_val(&**b),
+        EbpfEvent::Clone(b) => size_of_val(&**b),
+        EbpfEvent::Prctl(b) => size_of_val(&**b),
+        EbpfEvent::Kill(b) => size_of_val(&**b),
+        EbpfEvent::Ptrace(b) => size_of_val(&**b),
+        EbpfEvent::CommitCreds(b) => size_of_val(&**b),
+        EbpfEvent::InitModule(b) => size_of_val(&**b),
+        EbpfEvent::BpfProgLoad(b) => size_of_val(&**b),
+        EbpfEvent::BpfSocketFilter(b) => size_of_val(&**b),
+        EbpfEvent::Mprotect(b) => size_of_val(&**b),
+        EbpfEvent::MmapExec(b) => size_of_val(&**b),
+        EbpfEvent::Connect(b) => size_of_val(&**b),
+        EbpfEvent::DnsQuery(b) => size_of_val(&**b),
+        EbpfEvent::SendEntropy(b) => size_of_val(&**b),
+        EbpfEvent::File(b) => size_of_val(&**b),
+        EbpfEvent::FileRename(b) => size_of_val(&**b),
+        EbpfEvent::Unlink(b) => size_of_val(&**b),
+        EbpfEvent::IoUringSqe(b) => size_of_val(&**b),
+        EbpfEvent::Error(b) => size_of_val(&**b),
+        EbpfEvent::Loss(b) => size_of_val(&**b),
+        EbpfEvent::Start(b) => size_of_val(&**b),
+        EbpfEvent::Hash(b) => size_of_val(&**b),
+        EbpfEvent::Log(b) => size_of_val(&**b),
+        EbpfEvent::ThawProcesses(b) => size_of_val(&**b),
+        EbpfEvent::UserNsMap(b) => size_of_val(&**b),
+        EbpfEvent::TcpChunk(b) => size_of_val(&**b),
+    }
+}
+
+type PipeKey = (u64, u64);
+
+/// Events waiting to be sent to the consumer: those passed through
+/// (see EventProducer::pass_through_events) go first, in the order they
+/// were read, then the others in timestamp order.
 #[derive(Default)]
 struct EventPipe {
-    events: BTreeMap<(u64, u64), EbpfEvent>,
+    urgent: VecDeque<EbpfEvent>,
+    events: BTreeMap<PipeKey, EbpfEvent>,
     // only makes keys unique among equal timestamps
     seq: u64,
+    // heap bytes of the events held, and the most held so far
+    bytes: usize,
+    peak_bytes: usize,
+    peak_events: usize,
+    // the consumer queue was full at least once
+    backlogged: bool,
+    // bytes of events kept while the consumer queue is full; past them,
+    // sending waits for the consumer. One read pass can go over them, by at
+    // most the perf buffers' size. See Config::max_reader_buffer_mib.
+    max_bytes: usize,
 }
 
 impl EventPipe {
+    fn with_max_bytes(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            ..Default::default()
+        }
+    }
+
+    fn grow(&mut self, size: usize) {
+        self.bytes += size;
+        self.peak_bytes = self.peak_bytes.max(self.bytes);
+        self.peak_events = self.peak_events.max(self.events.len() + self.urgent.len());
+    }
+
     fn push(&mut self, event: EbpfEvent) {
-        self.events
-            .insert((event.info().timestamp, self.seq), event);
+        self.restore((event.info().timestamp, self.seq), event);
         self.seq = self.seq.wrapping_add(1);
     }
 
-    fn is_empty(&self) -> bool {
-        self.events.is_empty()
+    /// Puts back an event popped with [EventPipe::pop_keyed_older_than].
+    fn restore(&mut self, key: PipeKey, event: EbpfEvent) {
+        let size = event_size(&event);
+        self.events.insert(key, event);
+        self.grow(size);
     }
 
-    /// Pops the oldest event if its timestamp is below `watermark`.
-    fn pop_older_than(&mut self, watermark: u64) -> Option<EbpfEvent> {
+    fn push_urgent(&mut self, event: EbpfEvent) {
+        let size = event_size(&event);
+        self.urgent.push_back(event);
+        self.grow(size);
+    }
+
+    /// Puts back an event popped with [EventPipe::pop_urgent].
+    fn restore_urgent(&mut self, event: EbpfEvent) {
+        let size = event_size(&event);
+        self.urgent.push_front(event);
+        self.grow(size);
+    }
+
+    fn pop_urgent(&mut self) -> Option<EbpfEvent> {
+        let e = self.urgent.pop_front()?;
+        self.bytes -= event_size(&e);
+        Some(e)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.events.is_empty() && self.urgent.is_empty()
+    }
+
+    fn is_full(&self) -> bool {
+        self.bytes > self.max_bytes
+    }
+
+    /// Pops the oldest event, with its key, if its timestamp is below `watermark`.
+    fn pop_keyed_older_than(&mut self, watermark: u64) -> Option<(PipeKey, EbpfEvent)> {
         let oldest = self.events.first_entry()?;
         if oldest.key().0 >= watermark {
             return None;
         }
-        Some(oldest.remove())
+        let (key, e) = oldest.remove_entry();
+        self.bytes -= event_size(&e);
+        Some((key, e))
+    }
+
+    /// Pops the oldest event if its timestamp is below `watermark`.
+    #[cfg(test)]
+    fn pop_older_than(&mut self, watermark: u64) -> Option<EbpfEvent> {
+        self.pop_keyed_older_than(watermark).map(|(_, e)| e)
     }
 }
 
@@ -2759,9 +2887,10 @@ impl EventProducer {
             .collect::<Result<Vec<_>, _>>()
             .context("cannot open perf event buffer")?;
 
+        let pipe_max_bytes = config.max_reader_buffer_bytes();
         Ok(EventProducer {
             config,
-            pipe: EventPipe::default(),
+            pipe: EventPipe::with_max_bytes(pipe_max_bytes),
             batch: 0,
             sender,
             filter,
@@ -2778,17 +2907,54 @@ impl EventProducer {
     // Event ordering is a very important piece as it impacts on-host correlations.
     // Additionaly it is very useful as it guarantees events are printed/piped into
     // other tools in the damn good order.
-    fn send_events_older_than(&mut self, watermark: u64) -> anyhow::Result<()> {
-        while let Some(event) = self.pipe.pop_older_than(watermark) {
-            self.send_event(event)?;
+    //
+    // Sends passed-through events, then events older than `watermark`, as
+    // long as the consumer queue has room, unless the pipe is full, in which
+    // case it waits for the consumer. Returns true if the queue was full.
+    fn send_events_older_than(&mut self, watermark: u64) -> anyhow::Result<bool> {
+        loop {
+            let block = self.pipe.is_full();
+            if let Some(e) = self.pipe.pop_urgent() {
+                if let Some(e) = self.send_event(e, block)? {
+                    self.pipe.restore_urgent(e);
+                    return Ok(true);
+                }
+                continue;
+            }
+            let Some((key, e)) = self.pipe.pop_keyed_older_than(watermark) else {
+                return Ok(false);
+            };
+            if let Some(e) = self.send_event(e, block)? {
+                self.pipe.restore(key, e);
+                return Ok(true);
+            }
+        }
+    }
+
+    /// Sends every event left, waiting for the consumer.
+    fn send_all_events(&mut self) -> anyhow::Result<()> {
+        while let Some(e) = self.pipe.pop_urgent() {
+            self.send_event(e, true)?;
+        }
+        while let Some((_, e)) = self.pipe.pop_keyed_older_than(u64::MAX) {
+            self.send_event(e, true)?;
         }
         Ok(())
     }
 
-    fn send_event(&self, event: EbpfEvent) -> anyhow::Result<()> {
-        self.sender
-            .send(event)
-            .map_err(|_| anyhow!("event consumer stopped"))
+    /// Sends `event`, or gives it back if the consumer queue is full and
+    /// `block` is not set.
+    fn send_event(&self, event: EbpfEvent, block: bool) -> anyhow::Result<Option<EbpfEvent>> {
+        let stopped = || anyhow!("event consumer stopped");
+        if block {
+            self.sender.send(event).map_err(|_| stopped())?;
+            return Ok(None);
+        }
+        match self.sender.try_send(event) {
+            Ok(()) => Ok(None),
+            Err(TrySendError::Full(e)) => Ok(Some(e)),
+            Err(TrySendError::Disconnected(_)) => Err(stopped()),
+        }
     }
 
     /// Opens the mount namespace of an event as soon as it is read: a busy
@@ -2888,16 +3054,17 @@ impl EventProducer {
 
     /// this method pass through some events directly to the event processor
     /// only events that can be processed asynchronously should be passed through
-    fn pass_through_events(&self, e: &EbpfEvent) -> anyhow::Result<()> {
+    fn pass_through_events(&mut self, e: &EbpfEvent) -> anyhow::Result<()> {
         match e {
             EbpfEvent::Execve(e) => {
                 for e in bpf_events::HashEvent::all_from_execve(e) {
-                    self.send_event(EbpfEvent::from(e))?;
+                    self.pipe.push_urgent(EbpfEvent::from(e));
                 }
             }
 
             EbpfEvent::MmapExec(e) => {
-                self.send_event(bpf_events::HashEvent::new(e.info, e.data.filename).into())?;
+                self.pipe
+                    .push_urgent(bpf_events::HashEvent::new(e.info, e.data.filename).into());
             }
 
             _ => {}
@@ -2937,9 +3104,13 @@ impl EventProducer {
             if has_signal || is_stopped || self.reload {
                 break;
             }
-            self.send_events_older_than(read_start.saturating_sub(hold_ns))?;
+            let queue_full = self.send_events_older_than(read_start.saturating_sub(hold_ns))?;
+            self.pipe.backlogged |= queue_full;
 
-            let timeout_ms = if self.pipe.is_empty() {
+            let timeout_ms = if queue_full {
+                // keep reading the perf buffers while the consumer catches up
+                BACKPRESSURE_RETRY_MS
+            } else if self.pipe.is_empty() {
                 poll::NO_TIMEOUT
             } else {
                 EVENT_HOLD.as_millis() as c_int
@@ -2955,7 +3126,13 @@ impl EventProducer {
             // a second signal kills us, even if the flush below blocks
             signals::unblock_shutdown_signals()?;
         }
-        self.send_events_older_than(u64::MAX)?;
+        self.send_all_events()?;
+        if self.pipe.backlogged {
+            warn!(
+                "reader pipe peak: events={} bytes={}, held while the consumer was behind",
+                self.pipe.peak_events, self.pipe.peak_bytes
+            );
+        }
 
         if self.reload && !has_signal {
             return Ok(ProducerExit::Reload);
@@ -3928,6 +4105,14 @@ impl Command {
 
     fn consume(mut cons: EventConsumer, receiver: Receiver<EbpfEvent>) {
         cons.sink.flush_when_idle = true;
+        // files are hashed while their events wait in the reader's pipe
+        let workers = thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(MAX_HASH_WORKERS);
+        let magic_db = Arc::clone(&cons.sink.magic_db);
+        if let Err(e) = cons.sink.caches.start_hash_workers(workers, magic_db) {
+            warn!("failed to start hash workers, hashing on the consumer: {e}");
+        }
         #[cfg(debug_assertions)]
         let mut last_ts = 0;
         #[cfg(debug_assertions)]
@@ -4545,7 +4730,7 @@ mod tests {
                 killed_tasks: LruHashSet::with_max_entries(16),
                 output: Output::Memory(Vec::new()),
                 file_scanner: None,
-                magic_db: magic_db::load().unwrap(),
+                magic_db: Arc::new(magic_db::load().unwrap()),
                 scan_events_enabled: false,
                 actions_enabled: true,
                 flush_when_idle: false,
@@ -4864,6 +5049,67 @@ mod tests {
         pipe.push(event_at(25));
         assert_eq!(pop_timestamps(&mut pipe, u64::MAX), vec![25, 30, 40]);
         assert!(pipe.is_empty());
+    }
+
+    #[test]
+    fn pipe_counts_bytes_and_restores_in_place() {
+        let mut pipe = EventPipe::default();
+        for ts in [10, 20, 30] {
+            pipe.push(event_at(ts));
+        }
+        let one = event_size(&event_at(0));
+        assert_eq!(pipe.bytes, 3 * one);
+
+        // an event the consumer had no room for keeps its place
+        let (key, e) = pipe.pop_keyed_older_than(u64::MAX).unwrap();
+        assert_eq!(pipe.bytes, 2 * one);
+        pipe.restore(key, e);
+        assert_eq!(pop_timestamps(&mut pipe, u64::MAX), vec![10, 20, 30]);
+        assert_eq!(pipe.bytes, 0);
+        assert_eq!((pipe.peak_events, pipe.peak_bytes), (3, 3 * one));
+    }
+
+    #[test]
+    fn pipe_urgent_events_keep_their_order() {
+        let mut pipe = EventPipe::default();
+        pipe.push(event_at(5));
+        for ts in [30, 10, 20] {
+            pipe.push_urgent(event_at(ts));
+        }
+        let first = pipe.pop_urgent().unwrap();
+        pipe.restore_urgent(first);
+        let urgent: Vec<u64> = std::iter::from_fn(|| pipe.pop_urgent())
+            .map(|e| e.info().timestamp)
+            .collect();
+        // passed-through events go in reading order, not timestamp order
+        assert_eq!(urgent, vec![30, 10, 20]);
+        assert_eq!(pop_timestamps(&mut pipe, u64::MAX), vec![5]);
+        assert!(pipe.is_empty());
+        assert_eq!(pipe.bytes, 0);
+    }
+
+    #[test]
+    fn pipe_without_budget_waits_for_the_consumer() {
+        // a zero budget is full with a single event: the reader then blocks
+        // on the consumer as it did before the pipe kept events
+        let mut pipe = EventPipe::with_max_bytes(0);
+        assert!(!pipe.is_full());
+        pipe.push_urgent(event_at(1));
+        assert!(pipe.is_full());
+    }
+
+    #[test]
+    fn pipe_is_full_past_its_byte_budget() {
+        let max = 64 << 10;
+        let mut pipe = EventPipe::with_max_bytes(max);
+        let n = max / event_size(&event_at(0)) + 1;
+        for ts in 0..n as u64 {
+            assert!(!pipe.is_full());
+            pipe.push(event_at(ts));
+        }
+        assert!(pipe.is_full());
+        pipe.pop_keyed_older_than(u64::MAX).unwrap();
+        assert!(!pipe.is_full());
     }
 
     #[test]

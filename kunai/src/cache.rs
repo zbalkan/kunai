@@ -14,15 +14,20 @@ use sha1::Sha1;
 use sha2::{Sha256, Sha512};
 use std::{
     borrow::Cow,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::{self, File, OpenOptions},
     io::{self, SeekFrom},
     os::{
         fd::AsRawFd,
         unix::fs::{MetadataExt, OpenOptionsExt},
     },
+    panic::{self, AssertUnwindSafe},
     path::PathBuf,
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        Arc, Mutex, Weak,
+        mpsc::{self, Receiver, SyncSender, TrySendError},
+    },
+    thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime},
 };
 use thiserror::Error;
@@ -618,6 +623,75 @@ impl MntNsCache {
     }
 }
 
+/// Files waiting in the [HashPool] queue at most. Each one holds an open
+/// descriptor, so this also bounds the descriptors the pool keeps open.
+const HASH_QUEUE_SIZE: usize = 128;
+
+/// Hashes files on worker threads, so that the thread handling events waits
+/// for the hashes of a file only once an event needs them, and so that the
+/// files of a burst are hashed in parallel.
+struct HashPool {
+    jobs: Option<SyncSender<(Key, OpenedFile)>>,
+    done: Receiver<(Key, Arc<Hashes>)>,
+    // files queued or being hashed
+    in_flight: HashSet<Key>,
+    workers: Vec<JoinHandle<()>>,
+}
+
+impl HashPool {
+    fn new(workers: usize, magic_db: Arc<MagicDb>) -> io::Result<Self> {
+        let (jobs, queue) = mpsc::sync_channel::<(Key, OpenedFile)>(HASH_QUEUE_SIZE);
+        let (done_tx, done) = mpsc::channel();
+        let queue = Arc::new(Mutex::new(queue));
+        let workers = (0..workers.max(1))
+            .map(|_| {
+                let (queue, done_tx, magic_db) =
+                    (Arc::clone(&queue), done_tx.clone(), Arc::clone(&magic_db));
+                thread::Builder::new()
+                    .name("kunai-hasher".into())
+                    .spawn(move || {
+                        loop {
+                            // the lock is held only to take a job, not to hash it
+                            let job = queue.lock().map(|q| q.recv());
+                            let Ok(Ok((key, file))) = job else {
+                                return;
+                            };
+                            let path = key.path.clone();
+                            let size = file.meta.len();
+                            // whatever happens, the consumer gets an answer for
+                            // the key, otherwise it would wait for it forever
+                            let h = panic::catch_unwind(AssertUnwindSafe(|| {
+                                Hashes::from_file(path.clone(), file, &magic_db)
+                            }))
+                            .unwrap_or_else(|_| {
+                                Hashes::with_error(path, size, "hashing panicked".into())
+                            });
+                            if done_tx.send((key, Arc::new(h))).is_err() {
+                                return;
+                            }
+                        }
+                    })
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        Ok(Self {
+            jobs: Some(jobs),
+            done,
+            in_flight: HashSet::new(),
+            workers,
+        })
+    }
+}
+
+impl Drop for HashPool {
+    fn drop(&mut self) {
+        // workers stop once the queue is closed and empty
+        self.jobs.take();
+        for w in self.workers.drain(..) {
+            let _ = w.join();
+        }
+    }
+}
+
 /// Mount namespace cache shared with the event reader, which opens
 /// namespaces before their last process can exit.
 pub type SharedMntNsCache = Arc<Mutex<MntNsCache>>;
@@ -640,6 +714,8 @@ pub struct Caches {
     // to separate into two HashMaps to prevent
     // any race. Errors are cached only when a rescan would fail the same way.
     signatures: LruHashMap<Key, Result<Arc<[String]>, String>>,
+    // hashes files ahead of the events that need them, see [Caches::prefetch_hashes_in_ns]
+    hash_pool: Option<HashPool>,
 }
 
 const NS_CACHE_SIZE: usize = 256;
@@ -656,7 +732,112 @@ impl Caches {
             user_ns_evicted_in_use: false,
             hashes: LruHashMap::with_max_entries(cap),
             signatures: LruHashMap::with_max_entries(cap),
+            hash_pool: None,
         }
+    }
+
+    /// Hashes files prefetched with [Caches::prefetch_hashes_in_ns] on
+    /// `workers` threads. Without it, prefetching hashes on the caller.
+    pub fn start_hash_workers(&mut self, workers: usize, magic_db: Arc<MagicDb>) -> io::Result<()> {
+        self.hash_pool = Some(HashPool::new(workers, magic_db)?);
+        Ok(())
+    }
+
+    /// Moves hashes computed by the workers into the cache. If `wait_for` is
+    /// set, blocks until the hashes of that key are in.
+    fn collect_hashes(&mut self, wait_for: Option<&Key>) {
+        let Some(pool) = self.hash_pool.as_mut() else {
+            return;
+        };
+        loop {
+            let res = match wait_for {
+                Some(k) if pool.in_flight.contains(k) => pool.done.recv().ok(),
+                _ => pool.done.try_recv().ok(),
+            };
+            let Some((key, h)) = res else {
+                // nothing ready, or no worker left: nothing else can come in
+                if wait_for.is_some_and(|k| pool.in_flight.contains(k)) {
+                    pool.in_flight.clear();
+                }
+                return;
+            };
+            pool.in_flight.remove(&key);
+            self.hashes.insert(key, h);
+        }
+    }
+
+    /// Cached hashes of `key`, waiting for them if a worker is hashing the
+    /// file. `before_wait` runs before waiting, which may block for long.
+    fn cached_hashes(&mut self, key: &Key, before_wait: impl FnOnce()) -> Option<Arc<Hashes>> {
+        self.collect_hashes(None);
+        if self
+            .hash_pool
+            .as_ref()
+            .is_some_and(|p| p.in_flight.contains(key))
+        {
+            before_wait();
+            self.collect_hashes(Some(key));
+        }
+        self.hashes.get(key).cloned()
+    }
+
+    /// Starts hashing `path` in mount namespace `ns`, so that a later
+    /// [Caches::get_hashes_in_ns] of the same file finds its hashes ready.
+    /// The file is opened and checked here, as [Caches::get_hashes_in_ns]
+    /// does, and only read by a worker. Without workers, it is hashed now and
+    /// `before_read` runs before the file is read, which may block for long.
+    pub fn prefetch_hashes_in_ns(
+        &mut self,
+        ns: Mnt,
+        path: &Path,
+        magic_db: &MagicDb,
+        before_read: impl FnOnce(),
+    ) -> Result<(), Error> {
+        if self.hash_pool.is_none() {
+            return self
+                .get_hashes_in_ns(ns, path, magic_db, before_read)
+                .map(|_| ());
+        }
+
+        let (file, key) = self.open_in_ns(ns, path)?;
+        self.collect_hashes(None);
+        let Some(pool) = self.hash_pool.as_mut() else {
+            return Ok(());
+        };
+        if pool.in_flight.contains(&key) || self.hashes.contains_key(&key) {
+            return Ok(());
+        }
+
+        let in_flight = key.clone();
+        let mut job = (key, file);
+        loop {
+            let Some(jobs) = self.hash_pool.as_ref().and_then(|p| p.jobs.as_ref()) else {
+                return Ok(());
+            };
+            match jobs.try_send(job) {
+                Ok(()) => break,
+                // workers are busy: wait for one to finish, the queue then has room
+                Err(TrySendError::Full(j)) => {
+                    job = j;
+                    let Some(pool) = self.hash_pool.as_mut() else {
+                        return Ok(());
+                    };
+                    match pool.done.recv() {
+                        Ok((k, h)) => {
+                            pool.in_flight.remove(&k);
+                            self.hashes.insert(k, h);
+                        }
+                        // no worker left, the event will hash the file itself
+                        Err(_) => return Ok(()),
+                    }
+                }
+                Err(TrySendError::Disconnected(_)) => return Ok(()),
+            }
+        }
+        if let Some(pool) = self.hash_pool.as_mut() {
+            pool.in_flight.insert(in_flight);
+        }
+        Ok(())
     }
 
     /// Returns the shared instance of `ns`, or `None` if it is not valid.
@@ -820,7 +1001,13 @@ impl Caches {
             }
         }
 
-        let hashes = match (self.hashes.get(&key).cloned(), scanner) {
+        let mut before_read = Some(before_read);
+        let mut before_read = || {
+            if let Some(f) = before_read.take() {
+                f()
+            }
+        };
+        let hashes = match (self.cached_hashes(&key, &mut before_read), scanner) {
             (Some(hashes), None) => hashes,
             (hashes, scanner) => {
                 before_read();
@@ -879,8 +1066,14 @@ impl Caches {
     ) -> Result<Arc<Hashes>, Error> {
         let (file, key) = self.open_in_ns(ns, path)?;
 
-        if let Some(h) = self.hashes.get(&key) {
-            return Ok(Arc::clone(h));
+        let mut before_read = Some(before_read);
+        let mut before_read = || {
+            if let Some(f) = before_read.take() {
+                f()
+            }
+        };
+        if let Some(h) = self.cached_hashes(&key, &mut before_read) {
+            return Ok(h);
         }
 
         before_read();
@@ -1308,6 +1501,50 @@ mod tests {
         assert_eq!(names, expected.map(|n| Some(n.to_string())));
     }
 
+    // the consumer opens the file in the event's namespace, the worker reads
+    // the opened file from ours
+    #[test]
+    fn prefetch_hashes_the_file_of_the_event_namespace() {
+        if std::env::var_os(USERNS_ROOT_CHILD_ENV).is_none() {
+            run_as_userns_root("prefetch_hashes_the_file_of_the_event_namespace");
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        fs::write(&path, b"host").unwrap();
+        let setup = format!(
+            "mount -t tmpfs none {0} && printf container > {0}/file",
+            dir.path().display()
+        );
+        let (mut child, ns) = mnt_ns_child_with(&setup);
+        let pid = child.id() as i32;
+
+        let hashes = thread::spawn(move || {
+            namespace::unshare(libc::CLONE_FS).unwrap();
+            let mut caches = Caches::with_max_entries(4);
+            caches.cache_mnt_ns(pid, ns, None).unwrap();
+            // workers start from a thread that already entered the namespace
+            caches.in_mnt_ns(ns, || ()).unwrap();
+            let db = Arc::new(magic_db::load().unwrap());
+            caches.start_hash_workers(2, Arc::clone(&db)).unwrap();
+            let path = Path::Std(path);
+            caches.prefetch_hashes_in_ns(ns, &path, &db, || ()).unwrap();
+            // entering again must still work with the workers alive
+            let h = caches.get_hashes_in_ns(ns, &path, &db, || ()).unwrap();
+            let again = caches.in_mnt_ns(ns, || ());
+            (h, again.is_ok())
+        })
+        .join()
+        .unwrap();
+
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(hashes.0.error.is_none(), "{:?}", hashes.0.error);
+        assert_eq!(hashes.0.sha256, hex::encode(Sha256::digest(b"container")));
+        assert!(hashes.1);
+    }
+
     #[test]
     fn missing_account_files_are_kept_as_answer() {
         if std::env::var_os(USERNS_ROOT_CHILD_ENV).is_none() {
@@ -1658,6 +1895,155 @@ mod file_tests {
                 .unwrap();
         }
         assert_eq!(reads, 2);
+    }
+
+    fn caches_with_workers(workers: usize) -> (Caches, Mnt, Arc<MagicDb>) {
+        let (mut caches, ns) = caches();
+        let db = Arc::new(magic_db::load().unwrap());
+        caches.start_hash_workers(workers, Arc::clone(&db)).unwrap();
+        (caches, ns, db)
+    }
+
+    fn in_flight(caches: &Caches) -> usize {
+        caches.hash_pool.as_ref().map_or(0, |p| p.in_flight.len())
+    }
+
+    #[test]
+    fn prefetched_hashes_equal_inline_hashes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut pooled, ns, db) = caches_with_workers(2);
+        let (mut inline, _) = caches();
+        let files: Vec<_> = (0..8u8)
+            .map(|i| {
+                let path = Path::Std(dir.path().join(format!("f{i}")));
+                fs::write(path.as_path(), vec![i; 10_000 + i as usize]).unwrap();
+                path
+            })
+            .collect();
+
+        for p in &files {
+            pooled.prefetch_hashes_in_ns(ns, p, &db, || ()).unwrap();
+        }
+        for (i, p) in files.iter().enumerate() {
+            let mut reads = 0;
+            let got = pooled.get_hashes_in_ns(ns, p, &db, || reads += 1).unwrap();
+            let want = inline.get_hashes_in_ns(ns, p, &db, || ()).unwrap();
+            // the event never reads a prefetched file itself
+            assert!(reads <= 1);
+            assert_digests(&got, &vec![i as u8; 10_000 + i]);
+            assert_eq!(
+                (&got.path, &got.magic, got.size, &got.error),
+                (&want.path, &want.magic, want.size, &want.error)
+            );
+        }
+        assert_eq!(in_flight(&pooled), 0);
+    }
+
+    #[test]
+    fn prefetched_file_is_read_by_a_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut caches, ns, db) = caches_with_workers(1);
+        let path = Path::Std(dir.path().join("file"));
+        fs::write(path.as_path(), b"safe").unwrap();
+        let mut reads = 0;
+
+        // prefetched twice, hashed once
+        for _ in 0..2 {
+            caches
+                .prefetch_hashes_in_ns(ns, &path, &db, || reads += 1)
+                .unwrap();
+        }
+        assert!(in_flight(&caches) <= 1);
+        let h = caches.get_hashes_in_ns(ns, &path, &db, || ()).unwrap();
+        assert_digests(&h, b"safe");
+        assert_eq!(reads, 0, "a worker reads the file, not the caller");
+        assert_eq!(in_flight(&caches), 0);
+    }
+
+    #[test]
+    fn prefetch_beyond_the_queue_waits_for_workers() {
+        let dir = tempfile::tempdir().unwrap();
+        let n = HASH_QUEUE_SIZE + 40;
+        let (mut caches, ns, db) = caches_with_workers(1);
+        // the cache keeps every file, so that none is hashed twice
+        caches.hashes = LruHashMap::with_max_entries(2 * n);
+        let files: Vec<_> = (0..n)
+            .map(|i| {
+                let path = Path::Std(dir.path().join(format!("f{i}")));
+                fs::write(path.as_path(), i.to_le_bytes()).unwrap();
+                path
+            })
+            .collect();
+        for p in &files {
+            caches.prefetch_hashes_in_ns(ns, p, &db, || ()).unwrap();
+            assert!(in_flight(&caches) <= HASH_QUEUE_SIZE + 1);
+        }
+        for (i, p) in files.iter().enumerate() {
+            let h = caches.get_hashes_in_ns(ns, p, &db, || ()).unwrap();
+            assert_digests(&h, &i.to_le_bytes());
+        }
+    }
+
+    #[test]
+    fn file_changed_after_prefetch_is_hashed_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut caches, ns, db) = caches_with_workers(1);
+        let path = Path::Std(dir.path().join("file"));
+        fs::write(path.as_path(), b"before").unwrap();
+        caches.prefetch_hashes_in_ns(ns, &path, &db, || ()).unwrap();
+        // a new inode, so a new key whatever the timestamps' resolution
+        let tmp = dir.path().join("tmp");
+        fs::write(&tmp, b"after, longer").unwrap();
+        fs::rename(&tmp, path.as_path()).unwrap();
+        let h = caches.get_hashes_in_ns(ns, &path, &db, || ()).unwrap();
+        assert_digests(&h, b"after, longer");
+    }
+
+    #[test]
+    fn scan_uses_prefetched_hashes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut caches, ns, db) = caches_with_workers(1);
+        let path = Path::Std(dir.path().join("file"));
+        fs::write(path.as_path(), b"safe").unwrap();
+        caches.prefetch_hashes_in_ns(ns, &path, &db, || ()).unwrap();
+        let scan = caches
+            .get_scan_in_ns(ns, &path, Some(&mut scanner()), &db, || ())
+            .unwrap();
+        assert_eq!(scan.signatures.unwrap().as_ref(), ["safe"]);
+        assert_digests(&scan.hashes, b"safe");
+        assert_eq!(in_flight(&caches), 0);
+    }
+
+    #[test]
+    fn caches_drop_with_files_in_flight() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut caches, ns, db) = caches_with_workers(2);
+        for i in 0..16u8 {
+            let path = Path::Std(dir.path().join(format!("f{i}")));
+            fs::write(path.as_path(), vec![i; 1 << 16]).unwrap();
+            caches.prefetch_hashes_in_ns(ns, &path, &db, || ()).unwrap();
+        }
+        // joins the workers, which must not wait for anyone
+        drop(caches);
+    }
+
+    #[test]
+    fn prefetch_without_workers_hashes_inline() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = magic_db::load().unwrap();
+        let (mut caches, ns) = caches();
+        let path = Path::Std(dir.path().join("file"));
+        fs::write(path.as_path(), b"safe").unwrap();
+        let mut reads = 0;
+        caches
+            .prefetch_hashes_in_ns(ns, &path, &db, || reads += 1)
+            .unwrap();
+        assert_eq!(reads, 1);
+        let h = caches
+            .get_hashes_in_ns(ns, &path, &db, || reads += 1)
+            .unwrap();
+        assert_eq!(reads, 1);
+        assert_digests(&h, b"safe");
     }
 
     #[test]
