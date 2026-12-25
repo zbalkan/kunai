@@ -42,8 +42,23 @@ const NAME_CHANGE_GRACE: Duration = Duration::from_millis(500);
 const OUT_FILE: &str = "/tmp/bench-kunai.json";
 const DRAIN_QUIET: Duration = Duration::from_millis(500);
 const DRAIN_TICK: Duration = Duration::from_millis(20);
-const DRAIN_CAP: Duration = Duration::from_secs(30);
-const STOP_TIMEOUT: Duration = Duration::from_secs(30);
+const DRAIN_CAP: Duration = Duration::from_secs(60);
+/// output written in one [DRAIN_TICK] below which kunai is not catching up:
+/// events of other processes of the machine never stop
+const DRAIN_NOISE_BYTES: u64 = 16 << 10;
+const STOP_TIMEOUT: Duration = Duration::from_secs(60);
+/// how often kunai's memory is read during a run
+const MEM_TICK: Duration = Duration::from_millis(200);
+/// longest memory and CPU time series kept for a run
+const SERIES_POINTS: u64 = 60;
+/// connects of one operation of the `mixed` workload, besides its exec
+const MIXED_CONNECTS: u32 = 9;
+/// wake-up period of the load's workers at rates that need several
+/// operations per wake-up, as sleeping between operations caps the rate
+const BATCH_PERIOD: Duration = Duration::from_millis(2);
+/// connects made on every CPU once kunai is idle: the kernel reports lost
+/// samples only along with a later one of the same CPU
+const SENTINELS: usize = 3;
 const ERR_FILE: &str = "/tmp/bench-kunai.log";
 const FIXTURES: &str = "/tmp/bench-fixtures";
 /// where the `files` workload creates, renames and deletes its files
@@ -64,6 +79,9 @@ const CONNECT_DST: &str = "127.0.0.1:9";
 /// argument of the spawns that check whether kunai is ready, which a canary
 /// filter rule of every rule configuration prints
 const READY_MARK: &str = "bench-e2e-ready";
+/// argument of the latency probes, before their number; the canary rule
+/// matches it as well
+const PROBE_MARK: &str = "bench-e2e-ready-probe-";
 
 #[derive(Debug, Clone, Deserialize)]
 struct Build {
@@ -101,6 +119,13 @@ struct Plan {
     /// the build before it from one of the build itself
     #[serde(default)]
     shuffle_seed: Option<u64>,
+    /// runs every combination once before repeating any, so that drift of
+    /// the machine is not confounded with the rate
+    #[serde(default)]
+    rep_major: bool,
+    /// period of the latency probes, see [spawn_prober]; 0 for none
+    #[serde(default)]
+    probe_ms: u64,
     /// what each spawn of the load does, see [Workload::parse]
     #[serde(default = "default_workloads")]
     workloads: Vec<String>,
@@ -141,6 +166,8 @@ enum Workload {
     /// a UDP socket connected and closed, one `connect` event without exec,
     /// so that the load can outpace kunai
     Connect,
+    /// one `exec` followed by [MIXED_CONNECTS] `connect`
+    Mixed,
 }
 
 impl Workload {
@@ -151,6 +178,7 @@ impl Workload {
             "files" => Ok(Self::Files),
             "fresh" => Ok(Self::Fresh),
             "connect" => Ok(Self::Connect),
+            "mixed" => Ok(Self::Mixed),
             _ => {
                 if let Some(d) = s.strip_prefix("chain:") {
                     Ok(Self::Chain(d.parse().context("chain depth")?))
@@ -168,7 +196,7 @@ impl Workload {
         match self {
             Self::Chain(depth) => u64::from(depth) + 1,
             Self::Files | Self::Connect => 0,
-            Self::Spawn | Self::Exec | Self::Fresh | Self::Burst(_) => 1,
+            Self::Spawn | Self::Exec | Self::Fresh | Self::Burst(_) | Self::Mixed => 1,
         }
     }
 
@@ -230,7 +258,11 @@ struct RunResult {
     /// highest cumulative counts of loss events
     lost: u64,
     read_at_loss: u64,
+    /// CPU time of kunai's threads while the load ran
     cpu_ns: BTreeMap<String, u64>,
+    /// the same until kunai had caught up: the work of the whole load, also
+    /// when a build defers part of it
+    cpu_ns_drained: BTreeMap<String, u64>,
     reader_wchan: BTreeMap<String, u64>,
     drain_ms: u64,
     /// the output never went quiet for [DRAIN_QUIET] within [DRAIN_CAP]
@@ -256,6 +288,38 @@ struct RunResult {
     /// (builds that log it)
     pipe_peak_events: u64,
     pipe_peak_bytes: u64,
+    /// output of the whole run
+    final_bytes: u64,
+    /// execve events of the load in the whole output; under rules that
+    /// detect every exec, the share of `spawned` that was detected
+    final_load_execve: u64,
+    final_detections: BTreeMap<String, u64>,
+    /// peak memory up to readiness, which includes loading rules; above,
+    /// `kunai_vm_hwm_kb` is reset once kunai is ready
+    startup_hwm_kb: u64,
+    /// resident memory when the load starts, highest seen, and at the end
+    rss_start_kb: u64,
+    rss_peak_kb: u64,
+    rss_end_kb: u64,
+    anon_start_kb: u64,
+    anon_peak_kb: u64,
+    anon_end_kb: u64,
+    /// memory of the perf buffers, which RSS may not include
+    vm_pin_kb: u64,
+    vm_lck_kb: u64,
+    /// `[ms, rss KiB, anonymous KiB, consumer CPU ms, reader CPU ms]`
+    series: Vec<[u64; 5]>,
+    /// probes started during the load, those found in the output, and the
+    /// time from just before a probe starts to its execve being readable
+    probes: u64,
+    probes_seen: u64,
+    probe_ms_p50: f64,
+    probe_ms_p99: f64,
+    probe_ms_max: f64,
+    /// median time a probe took to run, the error bound of the delays above
+    probe_run_ms_p50: f64,
+    /// CPU time the hypervisor took from the machine during the load
+    steal_pct: f64,
 }
 
 fn main() {
@@ -486,9 +550,19 @@ fn run_plan(plan: &Plan) -> anyhow::Result<()> {
                 .flat_map(move |w| plan.rates.iter().map(move |&r| (c, w, r)))
         })
         .collect();
+    let schedule: Vec<_> = if plan.rep_major {
+        (0..plan.reps)
+            .flat_map(|rep| combos.iter().map(move |&c| (c, rep)))
+            .collect()
+    } else {
+        combos
+            .iter()
+            .flat_map(|&c| (0..plan.reps).map(move |rep| (c, rep)))
+            .collect()
+    };
     for scenario in &plan.scenarios {
-        for &(config, workload, rate) in &combos {
-            for rep in 0..plan.reps {
+        for &((config, workload, rate), rep) in &schedule {
+            {
                 let mut order: Vec<&Build> = plan.builds.iter().collect();
                 if let Some(seed) = plan.shuffle_seed {
                     shuffle(&mut order, run_seed(seed, scenario, rate, rep));
@@ -572,6 +646,8 @@ struct Tail {
     delays_ms: Vec<f64>,
     load_events: Vec<LoadEvent>,
     bytes: u64,
+    /// when the execve of each latency probe became readable
+    probes: BTreeMap<u64, u128>,
 }
 
 fn parse_utc_ns(s: &str) -> Option<u128> {
@@ -581,9 +657,12 @@ fn parse_utc_ns(s: &str) -> Option<u128> {
 
 impl Tail {
     fn line(&mut self, line: &str, arrival_ns: u128) {
-        let Ok(v) = serde_json::from_str::<Value>(line) else {
-            return;
-        };
+        if let Ok(v) = serde_json::from_str::<Value>(line) {
+            self.value(&v, arrival_ns);
+        }
+    }
+
+    fn value(&mut self, v: &Value, arrival_ns: u128) {
         let info = &v["info"];
         let name = info["event"]["name"].as_str().unwrap_or("?").to_string();
         self.total += 1;
@@ -598,6 +677,11 @@ impl Tail {
             && arrival_ns > t
         {
             self.delays_ms.push((arrival_ns - t) as f64 / 1e6);
+        }
+        if name == "execve"
+            && let Some(seq) = v["data"]["command_line"].as_str().and_then(probe_seq)
+        {
+            self.probes.entry(seq).or_insert(arrival_ns);
         }
         let creds = &info["task"]["creds"]["effective"];
         if name == "execve" && creds["uid"].as_u64() == Some(LOAD_UID as u64) {
@@ -700,6 +784,109 @@ fn thread_cpu_ns(pid: u32) -> BTreeMap<String, u64> {
     out
 }
 
+/// Memory of a process, in KiB.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+struct Memory {
+    rss: u64,
+    anon: u64,
+    hwm: u64,
+    pinned: u64,
+    locked: u64,
+}
+
+impl Memory {
+    fn read(pid: u32) -> Self {
+        Self::parse(&fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default())
+    }
+
+    fn parse(status: &str) -> Self {
+        let mut m = Self::default();
+        for line in status.lines() {
+            let Some((key, value)) = line.split_once(':') else {
+                continue;
+            };
+            let field = match key {
+                "VmRSS" => &mut m.rss,
+                "RssAnon" => &mut m.anon,
+                "VmHWM" => &mut m.hwm,
+                "VmPin" => &mut m.pinned,
+                "VmLck" => &mut m.locked,
+                _ => continue,
+            };
+            *field = value
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+        }
+        m
+    }
+}
+
+/// Stolen and total CPU ticks of the machine.
+fn steal_ticks() -> (u64, u64) {
+    let stat = fs::read_to_string("/proc/stat").unwrap_or_default();
+    let ticks: Vec<u64> = stat
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .split_whitespace()
+        .skip(1)
+        // guest time is already part of user time
+        .take(8)
+        .filter_map(|v| v.parse().ok())
+        .collect();
+    (ticks.get(7).copied().unwrap_or(0), ticks.iter().sum())
+}
+
+/// Makes a few events on every CPU, so that the kernel reports the samples
+/// it lost there, which it otherwise does only when a later event comes.
+fn sentinels() {
+    // SAFETY: plain syscall
+    let cpus = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_CONF) }.max(1) as usize;
+    let made = thread::spawn(move || {
+        for cpu in 0..cpus {
+            // pins this thread only
+            if pin(&[cpu]).is_err() {
+                continue;
+            }
+            for _ in 0..SENTINELS {
+                let _ = connect_once();
+            }
+        }
+    });
+    let _ = made.join();
+    thread::sleep(DRAIN_QUIET);
+}
+
+/// Sequence number in the command line of a latency probe.
+fn probe_seq(command_line: &str) -> Option<u64> {
+    let (_, seq) = command_line.rsplit_once(PROBE_MARK)?;
+    seq.trim().parse().ok()
+}
+
+/// Starts a numbered process every `period` until stopped, and returns when
+/// each was started and had ended. The timestamp of kunai's events is taken
+/// when they are processed, so it cannot tell how late they are.
+fn spawn_prober(
+    exe: &Path,
+    period: Duration,
+    stop: Arc<AtomicBool>,
+) -> thread::JoinHandle<Vec<(u128, u128)>> {
+    let exe = exe.to_path_buf();
+    thread::spawn(move || {
+        let mut sent = vec![];
+        while !period.is_zero() && !stop.load(Ordering::Relaxed) {
+            let start = now_ns();
+            let mark = format!("{PROBE_MARK}{}", sent.len());
+            Command::new(&exe).args(["true", &mark]).status().ok();
+            sent.push((start, now_ns()));
+            thread::sleep(period);
+        }
+        sent
+    })
+}
+
 fn wait_ready(exe: &Path, timeout: Duration) -> anyhow::Result<Duration> {
     let start = Instant::now();
     while start.elapsed() < timeout {
@@ -738,65 +925,63 @@ fn final_output(r: &mut RunResult) {
         return;
     };
     let mut t = Tail::default();
+    r.final_bytes = f.metadata().map_or(0, |m| m.len());
+    // each line is parsed once, for the counts and for the hashes
     for line in BufReader::new(f).lines().map_while(Result::ok) {
-        t.line(&line, 0);
+        if let Ok(v) = serde_json::from_str::<Value>(&line) {
+            t.value(&v, 0);
+            check_hash(&v, r);
+        }
     }
     r.final_events_total = t.total;
     r.final_lost = t.lost;
-    check_hashes(r);
+    r.final_load_execve = t.load_events.len() as u64;
+    r.final_detections = t.detections;
+    r.probes_seen = t.probes.len() as u64;
 }
 
-/// Checks the hashes kunai reported for the files of the `burst` workload,
-/// against those of their content, and for the load's executables.
-fn check_hashes(r: &mut RunResult) {
-    let Ok(f) = fs::File::open(OUT_FILE) else {
-        return;
-    };
+/// Checks the hash kunai reported if `v` is about a file of the `burst`
+/// workload, against that of its content, or about the load's executable.
+fn check_hash(v: &Value, r: &mut RunResult) {
     let note = |r: &mut RunResult, e: String| {
         if r.hash_error_examples.len() < 5 && !r.hash_error_examples.contains(&e) {
             r.hash_error_examples.push(e);
         }
     };
-    for line in BufReader::new(f).lines().map_while(Result::ok) {
-        let Ok(v) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
-        let name = v["info"]["event"]["name"].as_str().unwrap_or("");
-        let file = match name {
-            "mmap_exec" => &v["data"]["mapped"],
-            "execve"
-                if v["info"]["task"]["creds"]["effective"]["uid"].as_u64()
-                    == Some(LOAD_UID as u64) =>
-            {
-                &v["data"]["exe"]
-            }
-            _ => continue,
-        };
-        let path = file["path"].as_str().unwrap_or("");
-        let error = file["error"].as_str();
-        if name == "execve" {
-            if let Some(e) = error {
-                r.exec_hash_errors += 1;
-                note(r, format!("execve {path}: {e}"));
-            }
-            continue;
+    let name = v["info"]["event"]["name"].as_str().unwrap_or("");
+    let file = match name {
+        "mmap_exec" => &v["data"]["mapped"],
+        "execve"
+            if v["info"]["task"]["creds"]["effective"]["uid"].as_u64() == Some(LOAD_UID as u64) =>
+        {
+            &v["data"]["exe"]
         }
-        let Some(i) = path
-            .strip_prefix(BURST_DIR)
-            .and_then(|p| p.strip_prefix("/lib"))
-            .and_then(|p| p.strip_suffix(".so"))
-            .and_then(|p| p.parse::<u32>().ok())
-        else {
-            continue;
-        };
-        r.burst_hashed += 1;
+        _ => return,
+    };
+    let path = file["path"].as_str().unwrap_or("");
+    let error = file["error"].as_str();
+    if name == "execve" {
         if let Some(e) = error {
-            r.burst_hash_errors += 1;
-            note(r, format!("mmap_exec {path}: {e}"));
-        } else if file["sha256"].as_str() != Some(burst_sha256(i).as_str()) {
-            r.burst_hash_wrong += 1;
-            note(r, format!("mmap_exec {path}: wrong sha256"));
+            r.exec_hash_errors += 1;
+            note(r, format!("execve {path}: {e}"));
         }
+        return;
+    }
+    let Some(i) = path
+        .strip_prefix(BURST_DIR)
+        .and_then(|p| p.strip_prefix("/lib"))
+        .and_then(|p| p.strip_suffix(".so"))
+        .and_then(|p| p.parse::<u32>().ok())
+    else {
+        return;
+    };
+    r.burst_hashed += 1;
+    if let Some(e) = error {
+        r.burst_hash_errors += 1;
+        note(r, format!("mmap_exec {path}: {e}"));
+    } else if file["sha256"].as_str() != Some(burst_sha256(i).as_str()) {
+        r.burst_hash_wrong += 1;
+        note(r, format!("mmap_exec {path}: wrong sha256"));
     }
 }
 
@@ -840,8 +1025,12 @@ fn kunai_log(log: &str, r: &mut RunResult) {
                 .and_then(|v| v.trim_end_matches(',').parse().ok())
                 .unwrap_or(0);
         } else if line.contains(LOSS) {
-            r.kunai_read = log_field(line, " read=").and_then(|v| v.parse().ok()).unwrap_or(0);
-            r.kunai_lost = log_field(line, " lost=").and_then(|v| v.parse().ok()).unwrap_or(0);
+            r.kunai_read = log_field(line, " read=")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            r.kunai_lost = log_field(line, " lost=")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
             if let Some(i) = line.find(HINTS) {
                 r.kunai_top = line[i + HINTS.len()..].trim().to_string();
             }
@@ -892,14 +1081,8 @@ fn run_one(
     let pid = kunai.id();
 
     let res = measure(plan, exe, pid, r);
-    r.kunai_vm_hwm_kb = fs::read_to_string(format!("/proc/{pid}/status"))
-        .ok()
-        .and_then(|s| {
-            s.lines()
-                .find_map(|l| l.strip_prefix("VmHWM:"))
-                .and_then(|v| v.split_whitespace().next()?.parse().ok())
-        })
-        .unwrap_or(0);
+    r.kunai_vm_hwm_kb = Memory::read(pid).hwm;
+    sentinels();
     let stopping = Instant::now();
     r.stopped_cleanly = stop_kunai(&mut kunai);
     r.stop_ms = stopping.elapsed().as_millis() as u64;
@@ -919,6 +1102,44 @@ fn measure(plan: &Plan, exe: &Path, pid: u32, r: &mut RunResult) -> anyhow::Resu
 
     let stop_tail = Arc::new(AtomicBool::new(false));
     let tailer = spawn_tailer(Arc::clone(&stop_tail));
+
+    r.startup_hwm_kb = Memory::read(pid).hwm;
+    // resets VmHWM, so that it covers the run and not the start
+    fs::write(format!("/proc/{pid}/clear_refs"), "5").context("resetting VmHWM")?;
+
+    // memory, sampled until kunai has caught up
+    let stop_memory = Arc::new(AtomicBool::new(false));
+    let memory = {
+        let stop = Arc::clone(&stop_memory);
+        // a point per second, fewer for long runs
+        let step = Duration::from_secs((plan.seconds / SERIES_POINTS).max(1));
+        thread::spawn(move || {
+            let start = Instant::now();
+            let base = thread_cpu_ns(pid);
+            let mut samples = vec![];
+            let mut series: Vec<[u64; 5]> = vec![];
+            while !stop.load(Ordering::Relaxed) {
+                let m = Memory::read(pid);
+                samples.push(m);
+                if start.elapsed() >= step * series.len() as u32 {
+                    let cpu = thread_cpu_ns(pid);
+                    let ms = |name: &str| {
+                        let ns = |c: &BTreeMap<String, u64>| c.get(name).copied().unwrap_or(0);
+                        ns(&cpu).saturating_sub(ns(&base)) / 1_000_000
+                    };
+                    series.push([
+                        start.elapsed().as_millis() as u64,
+                        m.rss,
+                        m.anon,
+                        ms("kunai-consumer"),
+                        ms("kunai-reader"),
+                    ]);
+                }
+                thread::sleep(MEM_TICK);
+            }
+            (samples, series)
+        })
+    };
 
     // where the reader thread waits, sampled while the load runs
     let stop_sampling = Arc::new(AtomicBool::new(false));
@@ -946,6 +1167,13 @@ fn measure(plan: &Plan, exe: &Path, pid: u32, r: &mut RunResult) -> anyhow::Resu
         })
     };
 
+    let stop_probes = Arc::new(AtomicBool::new(false));
+    let prober = spawn_prober(
+        exe,
+        Duration::from_millis(plan.probe_ms),
+        Arc::clone(&stop_probes),
+    );
+    let steal_before = steal_ticks();
     let cpu_before = thread_cpu_ns(pid);
     let load_start = Instant::now();
     let mut load = Command::new(exe);
@@ -970,6 +1198,11 @@ fn measure(plan: &Plan, exe: &Path, pid: u32, r: &mut RunResult) -> anyhow::Resu
     let status = load.wait()?;
     r.load_ms = load_start.elapsed().as_millis() as u64;
     let cpu_after = thread_cpu_ns(pid);
+    let steal_after = steal_ticks();
+    r.steal_pct = 100.0 * steal_after.0.saturating_sub(steal_before.0) as f64
+        / steal_after.1.saturating_sub(steal_before.1).max(1) as f64;
+    stop_probes.store(true, Ordering::Relaxed);
+    let probes = prober.join().map_err(|_| anyhow!("prober panicked"))?;
     stop_sampling.store(true, Ordering::Relaxed);
     let _ = sampler.join();
     if !status.success() {
@@ -997,27 +1230,40 @@ fn measure(plan: &Plan, exe: &Path, pid: u32, r: &mut RunResult) -> anyhow::Resu
         // busy for more than a tenth of the tick: still catching up
         let working = now_cpu.saturating_sub(cpu) > DRAIN_TICK.as_nanos() as u64 / 10;
         cpu = now_cpu;
-        if len != last.0 || working {
-            last = (len, Instant::now());
+        if len.saturating_sub(last.0) > DRAIN_NOISE_BYTES || working {
+            last.1 = Instant::now();
         }
+        last.0 = len;
     }
     r.drain_ms = last.1.saturating_duration_since(drain_start).as_millis() as u64;
     r.drain_capped = drain_start.elapsed() >= DRAIN_CAP;
+
+    let cpu_drained = thread_cpu_ns(pid);
+    stop_memory.store(true, Ordering::Relaxed);
+    let (samples, series) = memory
+        .join()
+        .map_err(|_| anyhow!("memory sampler panicked"))?;
+    set_memory(r, &samples);
+    r.series = series;
 
     stop_tail.store(true, Ordering::Relaxed);
     let arrivals = tailer.join().map_err(|_| anyhow!("tailer panicked"))??;
     let tail = parse_output(&arrivals)?;
 
     let timeline = parse_load_output(&load_out, r)?;
-    r.cpu_ns = cpu_after
-        .iter()
-        .map(|(k, v)| {
-            (
-                k.clone(),
-                v.saturating_sub(*cpu_before.get(k).unwrap_or(&0)),
-            )
-        })
-        .collect();
+    let since_start = |cpu: &BTreeMap<String, u64>| {
+        cpu.iter()
+            .map(|(k, v)| {
+                (
+                    k.clone(),
+                    v.saturating_sub(*cpu_before.get(k).unwrap_or(&0)),
+                )
+            })
+            .collect()
+    };
+    r.cpu_ns = since_start(&cpu_after);
+    r.cpu_ns_drained = since_start(&cpu_drained);
+    set_probes(r, &probes, &tail.probes);
     r.reader_wchan = wchan.lock().map(|m| m.clone()).unwrap_or_default();
     r.events = tail.events;
     r.detections = tail.detections;
@@ -1032,6 +1278,35 @@ fn measure(plan: &Plan, exe: &Path, pid: u32, r: &mut RunResult) -> anyhow::Resu
     r.delay_ms_max = d.last().copied().unwrap_or(0.0);
     check_names(r, &tail.load_events, &timeline, change_ns);
     Ok(())
+}
+
+fn set_memory(r: &mut RunResult, samples: &[Memory]) {
+    let (Some(first), Some(last)) = (samples.first(), samples.last()) else {
+        return;
+    };
+    let max = |f: fn(&Memory) -> u64| samples.iter().map(f).max().unwrap_or(0);
+    (r.rss_start_kb, r.anon_start_kb) = (first.rss, first.anon);
+    (r.rss_end_kb, r.anon_end_kb) = (last.rss, last.anon);
+    r.rss_peak_kb = max(|m| m.rss);
+    r.anon_peak_kb = max(|m| m.anon);
+    r.vm_pin_kb = max(|m| m.pinned);
+    r.vm_lck_kb = max(|m| m.locked);
+}
+
+fn set_probes(r: &mut RunResult, sent: &[(u128, u128)], seen: &BTreeMap<u64, u128>) {
+    let ms = |from: u128, to: u128| to.saturating_sub(from) as f64 / 1e6;
+    let mut delays: Vec<f64> = seen
+        .iter()
+        .filter_map(|(&seq, &arrival)| Some(ms(sent.get(seq as usize)?.0, arrival)))
+        .collect();
+    delays.sort_by(f64::total_cmp);
+    let mut runs: Vec<f64> = sent.iter().map(|&(from, to)| ms(from, to)).collect();
+    runs.sort_by(f64::total_cmp);
+    r.probes = sent.len() as u64;
+    r.probe_ms_p50 = percentile(&delays, 0.5);
+    r.probe_ms_p99 = percentile(&delays, 0.99);
+    r.probe_ms_max = delays.last().copied().unwrap_or(0.0);
+    r.probe_run_ms_p50 = percentile(&runs, 0.5);
 }
 
 /// Expected names: one per namespace the load ran in, over a time window.
@@ -1144,12 +1419,14 @@ fn load_main(args: &[String]) -> anyhow::Result<()> {
             let burst = match wl {
                 Workload::Burst(files) => {
                     let half = Duration::from_secs(seconds) / 2;
-                    Some(thread::spawn(move || -> anyhow::Result<(u128, u64, u128)> {
-                        thread::sleep(half);
-                        let from = now_ns();
-                        let n = burst_once(files)?;
-                        Ok((from, n, now_ns()))
-                    }))
+                    Some(thread::spawn(
+                        move || -> anyhow::Result<(u128, u64, u128)> {
+                            thread::sleep(half);
+                            let from = now_ns();
+                            let n = burst_once(files)?;
+                            Ok((from, n, now_ns()))
+                        },
+                    ))
                 }
                 _ => None,
             };
@@ -1353,12 +1630,24 @@ fn spawn_once(exe: &Path, wl: Workload, id: &str) -> anyhow::Result<()> {
             fs::remove_file(&path)?;
             status?;
         }
-        Workload::Connect => {
-            let sock = std::net::UdpSocket::bind("127.0.0.1:0")?;
-            sock.connect(CONNECT_DST)?;
+        Workload::Connect => connect_once()?,
+        Workload::Mixed => {
+            Command::new(exe).arg("true").status()?;
+            for _ in 0..MIXED_CONNECTS {
+                connect_once()?;
+            }
         }
     }
     Ok(())
+}
+
+fn connect_once() -> std::io::Result<()> {
+    std::net::UdpSocket::bind("127.0.0.1:0")?.connect(CONNECT_DST)
+}
+
+/// Operations a worker makes per wake-up, given the time between two.
+fn batch_size(interval: Duration) -> u32 {
+    (BATCH_PERIOD.as_nanos() / interval.as_nanos().max(1)).max(1) as u32
 }
 
 fn deadline_ns(deadline: Instant) -> u128 {
@@ -1385,8 +1674,12 @@ fn spawn_workers(
             thread::spawn(move || -> anyhow::Result<u64> {
                 let mut n = 0;
                 let mut next = Instant::now();
+                let batch = interval.map_or(1, batch_size);
                 while Instant::now() < deadline && n < limit {
-                    if let Some(i) = interval {
+                    if let Some(i) = interval
+                        && n % u64::from(batch) == 0
+                    {
+                        let i = i * batch;
                         let now = Instant::now();
                         // a worker that fell behind resumes from now
                         if next + i < now {
@@ -1534,13 +1827,64 @@ mod tests {
 
     #[test]
     fn burst_and_connect_parse() {
-        assert_eq!(Workload::parse("burst:700").ok(), Some(Workload::Burst(700)));
+        assert_eq!(
+            Workload::parse("burst:700").ok(),
+            Some(Workload::Burst(700))
+        );
         assert!(Workload::parse("burst:").is_err());
         assert_eq!(Workload::parse("connect").ok(), Some(Workload::Connect));
         assert!(!Workload::Burst(1).runs_as_load_uid());
         assert_eq!(Workload::Burst(9).processes_per_spawn(), 1);
         assert_eq!(Workload::Connect.processes_per_spawn(), 0);
         assert!(Workload::Connect.counts_ops() && !Workload::Burst(1).counts_ops());
+    }
+
+    #[test]
+    fn mixed_is_one_process_and_runs_as_the_load() {
+        assert_eq!(Workload::parse("mixed").ok(), Some(Workload::Mixed));
+        assert_eq!(Workload::Mixed.processes_per_spawn(), 1);
+        assert!(Workload::Mixed.runs_as_load_uid() && !Workload::Mixed.counts_ops());
+    }
+
+    #[test]
+    fn batches_only_at_rates_beyond_one_operation_per_wake_up() {
+        assert_eq!(batch_size(Duration::from_millis(8)), 1);
+        assert_eq!(batch_size(Duration::from_millis(2)), 1);
+        assert_eq!(batch_size(Duration::from_micros(80)), 25);
+        assert_eq!(batch_size(Duration::ZERO), 2_000_000);
+    }
+
+    #[test]
+    fn memory_is_read_from_status() {
+        let m = Memory::parse(
+            "Name:\tkunai\nVmLck:\t       1 kB\nVmPin:\t       2 kB\nVmHWM:\t   300 kB\n\
+             VmRSS:\t   200 kB\nRssAnon:\t   150 kB\n",
+        );
+        let want = Memory {
+            rss: 200,
+            anon: 150,
+            hwm: 300,
+            pinned: 2,
+            locked: 1,
+        };
+        assert_eq!(m, want);
+    }
+
+    #[test]
+    fn probes_are_timed_from_their_start_to_their_arrival() {
+        assert_eq!(
+            probe_seq("/x/bench-e2e true bench-e2e-ready-probe-12"),
+            Some(12)
+        );
+        assert_eq!(probe_seq("/x/bench-e2e true bench-e2e-ready"), None);
+        let mut t = Tail::default();
+        t.line(
+            r#"{"info":{"event":{"name":"execve"}},"data":{"command_line":"b true bench-e2e-ready-probe-1"}}"#,
+            9_000_000,
+        );
+        let mut r = RunResult::default();
+        set_probes(&mut r, &[(0, 1_000_000), (2_000_000, 5_000_000)], &t.probes);
+        assert_eq!((r.probes, r.probe_ms_p50, r.probe_ms_max), (2, 7.0, 7.0));
     }
 
     #[test]

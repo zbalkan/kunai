@@ -1,0 +1,213 @@
+# Combined benchmark and stress test of the build with every fix. Fork-only,
+# never merged upstream. Natively on x86-64 and AArch64, kunai on 2 CPUs and
+# the load on the others:
+#   burst*   1,000 spawns/s for 20 s, with 0, 700 or 3,000 new 1 MiB files
+#            mapped executable at 10 s; main and the four combinations of the
+#            rule engine (G2) and hashing fixes on top of the three PRs
+#   connect, exec, mixed
+#            ramps of the offered rate up to as fast as the load can, main
+#            and the full build, on two machines per architecture
+#   soak     1,000 execs/s for 10 minutes
+# each without rules (R0) and with the DIGISQUAD server profile (R1).
+# Runs only for a push whose head commit message contains [bench-stress], or
+# [bench-stress-smoke] for a few short runs of everything.
+name: Bench stress
+
+on:
+  push:
+    branches: ["bench/**"]
+
+concurrency:
+  group: bench-stress-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  MAIN_SHA: b634027
+  # main + #317 + #318 + #319
+  V2_SHA: e8c2ef022fa59cd004225eabd91d719ea7e91b49
+  # v2 + gene with G2
+  V3_SHA: bec5710
+  # v2 + async hashing + elastic reader buffer
+  ELASTIC_SHA: dc68f5a458f8659b8abbfbb14f0ced74b021af43
+  # v3 + elastic, everything
+  V4_SHA: 096d5925c948f6f4492f849eb26eb0a318bceb45
+
+jobs:
+  test:
+    if: github.repository != 'kunai-project/kunai' && contains(github.event.head_commit.message, '[bench-stress')
+    name: Test full build ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-26.04-arm
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: git checkout -q --detach "$V4_SHA"
+      - name: Install system tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools libbpf-dev clang lld
+      - uses: cargo-bins/cargo-binstall@main
+      - name: Install Rust tools
+        run: |
+          cargo binstall -y bpf-linker
+          rustup toolchain install nightly-${{ matrix.arch }}-unknown-linux-gnu
+          rustup component add rust-src --toolchain nightly-${{ matrix.arch }}-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: stress-test-${{ matrix.arch }}
+      # the same checks as ci.yml, which runs for main only
+      - name: Clippy
+        run: cargo clippy -- -D warnings
+      - name: Allow unprivileged user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Test
+        run: cargo test --all-features
+
+  build:
+    if: github.repository != 'kunai-project/kunai' && contains(github.event.head_commit.message, '[bench-stress')
+    name: Build ${{ matrix.label }} ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: true
+      matrix:
+        arch: [x86_64, aarch64]
+        label: [harness, main, v2, v3, elastic, v4]
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-26.04-arm
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Select the commit
+        run: |
+          set -euo pipefail
+          case "${{ matrix.label }}" in
+            harness) ref=HEAD ;;
+            main) ref="$MAIN_SHA" ;;
+            v2) ref="$V2_SHA" ;;
+            v3) ref="$V3_SHA" ;;
+            elastic) ref="$ELASTIC_SHA" ;;
+            v4) ref="$V4_SHA" ;;
+          esac
+          sha=$(git rev-parse "$ref")
+          git checkout -q --detach "$sha"
+          mkdir -p dist
+          echo "${{ matrix.label }} $sha" | tee "dist/sha-${{ matrix.label }}.txt"
+      - name: Install system tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libbpf-dev clang lld musl-tools
+      - uses: cargo-bins/cargo-binstall@main
+      - name: Install Rust tools
+        run: |
+          cargo binstall -y bpf-linker
+          rustup toolchain install nightly
+          rustup component add rust-src --toolchain nightly
+          rustup target add ${{ matrix.arch }}-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: e2e-${{ matrix.label }}-${{ matrix.arch }}
+      - name: Build
+        run: |
+          set -euxo pipefail
+          target=${{ matrix.arch }}-unknown-linux-musl
+          if [ "${{ matrix.label }}" = harness ]; then
+            cargo build --release --target "$target" -p kunai --bin bench-e2e
+            cp "target/$target/release/bench-e2e" dist/
+          else
+            cargo build --release --target "$target" -p kunai --bin kunai
+            cp "target/$target/release/kunai" "dist/kunai-${{ matrix.label }}"
+            cargo tree --target "$target" -p kunai -i gene -e normal | head -1 | tee -a "dist/sha-${{ matrix.label }}.txt"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.arch }}-${{ matrix.label }}
+          path: dist
+
+  host:
+    needs: build
+    name: ${{ matrix.plan }} ${{ matrix.shard }} ${{ matrix.arch }}
+    runs-on: ${{ matrix.arch == 'x86_64' && 'ubuntu-latest' || 'ubuntu-26.04-arm' }}
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+        plan: [burst0, burst700, burst3000, connect, exec, mixed, soak]
+        shard: [1]
+        include:
+          - { arch: x86_64, plan: connect, shard: 2 }
+          - { arch: x86_64, plan: exec, shard: 2 }
+          - { arch: x86_64, plan: mixed, shard: 2 }
+          - { arch: aarch64, plan: connect, shard: 2 }
+          - { arch: aarch64, plan: exec, shard: 2 }
+          - { arch: aarch64, plan: mixed, shard: 2 }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-${{ matrix.arch }}-*
+          path: dist
+          merge-multiple: true
+      - name: Keep the builds of the plan
+        run: |
+          chmod +x dist/bench-e2e dist/kunai-*
+          case "${{ matrix.plan }}" in
+            burst*) ;;
+            *) rm dist/kunai-v2 dist/kunai-v3 dist/kunai-elastic ;;
+          esac
+          grep -H . dist/sha-*.txt
+          sudo apt-get install -y python3-yaml
+      - name: Fetch the rule sets
+        run: scripts/bench/tasks/fetch_rules.sh rules
+      - name: Run
+        env:
+          SMOKE: ${{ contains(github.event.head_commit.message, '[bench-stress-smoke]') && '1' || '0' }}
+        shell: bash
+        run: |
+          sudo SMOKE="$SMOKE" scripts/bench/stress/run.sh dist rules "${{ matrix.plan }}" \
+            "results/${{ matrix.plan }}-${{ matrix.shard }}" "${{ matrix.shard }}" | cut -c1-600
+      - name: Tables
+        if: always()
+        run: python3 scripts/bench/stress/analyze.py results
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stress-${{ matrix.arch }}-${{ matrix.plan }}-${{ matrix.shard }}
+          path: results
+
+  report:
+    needs: [build, host]
+    if: always() && needs.build.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: stress-*
+          path: results
+      - name: Report
+        shell: bash
+        run: python3 scripts/bench/stress/analyze.py results --csv runs.csv | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stress-report
+          path: runs.csv

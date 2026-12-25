@@ -1,0 +1,30 @@
+{
+  "builds": [],
+  "scenarios": [
+    "host"
+  ],
+  "workers": 8,
+  "kunai_cpus": [],
+  "load_cpus": [],
+  "ready_timeout_s": 300,
+  "churn_spawns": 50,
+  "shuffle_seed": 20261225,
+  "rep_major": true,
+  "probe_ms": 100,
+  "workloads": [
+    "connect"
+  ],
+  "rates": [
+    10000,
+    20000,
+    40000,
+    60000,
+    80000,
+    100000,
+    120000,
+    160000,
+    0
+  ],
+  "seconds": 10,
+  "reps": 3
+}
