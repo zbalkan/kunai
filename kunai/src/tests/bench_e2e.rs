@@ -1251,14 +1251,20 @@ fn measure(plan: &Plan, exe: &Path, pid: u32, r: &mut RunResult) -> anyhow::Resu
         bail!("load failed: {load_out}");
     }
 
-    // drained once the output stops growing and kunai's consumer and hash
-    // workers stop working for a while: a consumer hashing a burst writes
-    // nothing for seconds. Other processes of the machine keep the output
+    // drained once the output stops growing and kunai's reader, consumer and
+    // hash workers stop working for a while: a consumer hashing a burst writes
+    // nothing for seconds, and one whose reader is copying large perf buffers
+    // may wait for it. Other processes of the machine keep the output
     // from ever stopping completely, hence the cap.
     let busy_ns = |pid| -> u64 {
         thread_cpu_ns(pid)
             .iter()
-            .filter(|(k, _)| matches!(k.as_str(), "kunai-consumer" | "kunai-hasher"))
+            .filter(|(k, _)| {
+                matches!(
+                    k.as_str(),
+                    "kunai-reader" | "kunai-consumer" | "kunai-hasher"
+                )
+            })
             .map(|(_, v)| v)
             .sum()
     };

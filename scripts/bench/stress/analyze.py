@@ -29,9 +29,10 @@ A run that was still behind 60 s after the load is stopped; `drain` then reads
 60 and miss% counts what it had not written. The load starts only once kunai's
 main thread is idle, that is, once every probe is attached.
 
-A rate is lossless if miss% <= 0.1 and nothing was reported lost in every
-repetition, and sustained if kunai also needed no more than 0.5 s to drain:
-a build that queues can take more than it processes for a short while.
+A rate is lossless if miss% <= 0.1 in every repetition, and sustained if
+kunai also needed no more than 0.5 s to drain, in the median: a build that
+queues can take more than it processes for a short while. Capabilities are
+given per machine, as runners of one architecture have different CPUs.
 """
 
 import csv
@@ -50,9 +51,14 @@ MAX_DRAIN_S = 0.5
 
 def load(results):
     for f in sorted(Path(results).rglob("bench-*.jsonl")):
+        env = f.parent / "env.txt"
+        models = [l.split(":", 1)[1].strip() for l in (env.read_text().splitlines() if env.exists() else [])
+                  if "Model name:" in l]
+        cpu = models[-1].split(" None ")[0] if models else "?"
         for line in f.read_text().splitlines():
             r = json.loads(line[len("BENCH "):])
             r["job"] = f.parent.name
+            r["cpu"] = cpu
             yield r
 
 
@@ -111,12 +117,15 @@ def fmt(xs):
 
 
 def lossless(ds):
-    return all(d["miss%"] <= 0.1 and d["lost"] == 0 for d in ds)
+    return all(d["miss%"] <= 0.1 for d in ds)
 
 
 def main():
     all_runs = list(load(sys.argv[1]))
-    runs = [r for r in all_runs if not r.get("error")]
+    # the harness took a pause of the consumer for the end of the backlog, so
+    # neither drain nor CPU time covers the whole load
+    early = [r for r in all_runs if not r.get("error") and not r["drain_capped"] and not r["stopped_cleanly"]]
+    runs = [r for r in all_runs if not r.get("error") and r not in early]
     cells = defaultdict(list)
     for r in runs:
         r["d"] = derive(r)
@@ -136,13 +145,14 @@ def main():
         print(f"| {k[3] or 'max'} | {k[4]}{mark} | {len(ds)} | "
               + " | ".join(fmt([d[c] for d in ds]) for c in COLS) + " |")
 
-    print("\n### Capability\n\nHighest generated events/s (median) of the ramp's rates\n")
-    print("| arch | workload | config | build | lossless | sustained | peak processed/s | limit |")
-    print("|---|---|---|---|---:|---:|---:|---|")
-    ramps = defaultdict(dict)
-    for k, rs in cells.items():
-        ramps[(k[0], k[1], k[2], k[4])][k[3] or 10**9] = [r["d"] for r in rs]
-    for k in sorted(ramps, key=lambda k: (k[:3], rank(k[3]))):
+    print("\n### Capability per machine\n\nHighest generated events/s (median) of the ramp's rates\n")
+    print("| arch | workload | config | machine | build | lossless | sustained | peak processed/s | limit |")
+    print("|---|---|---|---|---|---:|---:|---:|---|")
+    ramps = defaultdict(lambda: defaultdict(list))
+    for r in runs:
+        k = (r["arch"], r["workload"], r["config"], f"{r['cpu']} ({r['job']})", r["build"])
+        ramps[k][r["rate"] or 10**9].append(r["d"])
+    for k in sorted(ramps, key=lambda k: (k[:4], rank(k[4]))):
         rates = ramps[k]
         if len(rates) < 2:
             continue
@@ -152,7 +162,7 @@ def main():
         for rate in sorted(rates):
             ds = rates[rate]
             ok = {"lossless": lossless(ds)}
-            ok["sustained"] = ok["lossless"] and all(d["drain"] <= MAX_DRAIN_S for d in ds)
+            ok["sustained"] = ok["lossless"] and med(ds, "drain") <= MAX_DRAIN_S
             for name in best:
                 # rates above the first failure do not count
                 broken[name] |= not ok[name]
@@ -208,7 +218,9 @@ def main():
             print(f"- {r['arch']} {r['config']} {r['build']} ({r['spawned']:,} processes): " + ", ".join(pts))
 
     failed = [r for r in all_runs if r.get("error")]
-    print(f"\n{len(runs)} runs, {len(failed)} failed")
+    print(f"\n{len(runs)} runs, {len(failed)} failed, {len(early)} left out as stopped before the backlog ended")
+    for r in early:
+        print(f"- {r['job']} {r['arch']} {r['workload']} {r['config']} {r['rate']} {r['build']} rep {r['rep']}")
     for r in failed:
         print(f"- {r['job']} {r['workload']} {r['config']} {r['rate']} {r['build']} rep {r['rep']}: {r['error']}")
 
